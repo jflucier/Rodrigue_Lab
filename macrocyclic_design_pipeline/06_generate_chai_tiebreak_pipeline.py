@@ -23,6 +23,7 @@ the ColabFold server (prep job); binders run with a query-only MSA.
 """
 import argparse
 import csv
+import json
 import math
 import subprocess
 import sys
@@ -227,8 +228,8 @@ def main():
     ap.add_argument("--workers", type=int, default=2, help="concurrent Chai processes per GPU task")
     ap.add_argument("--time", default="03:00:00")
     ap.add_argument("--prep-time", default="00:45:00")
-    ap.add_argument("--mem", default=None, help="default 48G x workers")
-    ap.add_argument("--cpus", type=int, default=None, help="default 4 x workers")
+    ap.add_argument("--mem", default=None, help="default 30G x workers")
+    ap.add_argument("--cpus", type=int, default=None, help="default 2 x workers")
     ap.add_argument("--num-samples", type=int, default=3, help="Chai diffusion samples per design")
     ap.add_argument("--trunk-recycles", type=int, default=3)
     ap.add_argument("--diffn-steps", type=int, default=200)
@@ -277,7 +278,7 @@ def main():
     n_tasks = math.ceil(len(cands) / a.chunk_size)
     use_mps = 1 if (a.workers > 1 and not a.no_mps) else 0
     mem = a.mem or f"{30 * a.workers}G"
-    cpus = a.cpus or 1 * a.workers
+    cpus = a.cpus or 2 * a.workers   # OMP_NUM_THREADS=2 per worker in CHAI_TEMPLATE
     esm_flag = "--no-use-esm-embeddings" if a.no_esm else ""
     afcyc_pred = Path(a.afcyc_pred_dir).resolve() if a.afcyc_pred_dir else None
     m = {
@@ -292,6 +293,15 @@ def main():
         "AFCYC_ARG": f'--afcyc-pred-dir "{afcyc_pred}"' if afcyc_pred else "",
         "RMSD_CUTOFF": a.rmsd_cutoff, "N_TASKS": n_tasks, "MAX_CONC": a.max_concurrent,
     }
+    (out / "params.json").write_text(json.dumps(
+        {"rmsd_cutoff": a.rmsd_cutoff, "num_samples": a.num_samples,
+         "trunk_recycles": a.trunk_recycles, "diffn_steps": a.diffn_steps, "seed": a.seed,
+         "esm_embeddings": not a.no_esm, "extra_args": a.extra_args,
+         "binder_chain": a.binder_chain, "target_chain": a.target_chain,
+         "afcyc_pred_dir": str(afcyc_pred) if afcyc_pred else None,
+         "cboltz_out": str(cb), "n_candidates": len(cands), "chunk_size": a.chunk_size,
+         "workers": a.workers, "cpus": cpus, "mem": mem,
+         "chai_sif": str(Path(a.chai_sif).resolve())}, indent=2) + "\n")
     (out / "chai_step.slurm").write_text(fill(CHAI_TEMPLATE, m))
     (out / "prep_chai_msa.slurm").write_text(fill(PREP_TEMPLATE, m))
     sub = out / "submit_chai.sh"
@@ -303,6 +313,8 @@ def main():
     print(f"Workers/task        : {a.workers} (cpus {cpus}, mem {mem}, MPS {'on' if use_mps else 'off'}, time {a.time})")
     print(f"Chai settings       : {a.num_samples} samples, {a.trunk_recycles} recycles, "
           f"{a.diffn_steps} steps, ESM {'off' if a.no_esm else 'on'}")
+    print(f"Agreement cutoff    : {a.rmsd_cutoff} A binder CA RMSD (recorded in params.json "
+          f"and in the rmsd_cutoff column of every result CSV)")
     print(f"AfCycDesign ref     : {afcyc_pred if afcyc_pred else 'relaxed input complex'}")
     print(f"Boltz poses         : {cb / 'boltz_predictions'}")
     print(f"Target length       : {len(tseq)}")

@@ -38,7 +38,7 @@ def main():
     args = ap.parse_args()
 
     try:
-        df = pd.read_csv(args.csv)
+        df = pd.read_csv(args.csv, sep=None, engine="python")  # sniffs , or \t
     except Exception as e:
         sys.exit(f"Could not read {args.csv}: {e}")
     n_total = len(df)

@@ -31,7 +31,7 @@ AA1TO3 = {v: k for k, v in cbv.AA3.items()}
 COLS = ["design", "round", "sequence", "n_samples", "top_sample", "agg_score", "iptm", "ptm",
         "rmsd_chai_vs_afcyc", "rmsd_chai_vs_boltz", "rmsd_target_vs_afcyc",
         "n_samples_agree_afcyc", "n_samples_agree_boltz", "agree_afcyc", "agree_boltz",
-        "verdict", "ref_source", "error"]
+        "verdict", "rmsd_cutoff", "ref_source", "error"]
 
 
 def read_cif_chains(path):
@@ -59,7 +59,9 @@ def read_cif_chains(path):
                     continue
                 if "_atom_site.group_PDB" in idx and f[idx["_atom_site.group_PDB"]] != "ATOM":
                     continue
-                if f[idx.get("_atom_site.pdbx_PDB_model_num", idx["_atom_site.label_atom_id"])] not in ("1", "CA"):
+                # keep the first model only; a missing column means a single-model file
+                mnum = "_atom_site.pdbx_PDB_model_num"
+                if mnum in idx and f[idx[mnum]] != "1":
                     continue
                 aa = cbv.AA3.get(f[idx["_atom_site.label_comp_id"]], "X")
                 xyz = tuple(float(f[idx[k]]) for k in ("_atom_site.Cartn_x", "_atom_site.Cartn_y", "_atom_site.Cartn_z"))
@@ -107,6 +109,7 @@ def main():
     for design, bseq, relaxed in jobs:
         row = {c: "" for c in COLS}
         row["design"], row["sequence"] = design, bseq
+        row["rmsd_cutoff"] = a.rmsd_cutoff
         m = design.rsplit("_r", 1)
         row["round"] = m[1] if len(m) == 2 and m[1].isdigit() else ""
         try:

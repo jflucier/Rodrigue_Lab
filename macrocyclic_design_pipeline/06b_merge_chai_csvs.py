@@ -8,10 +8,15 @@ Writes in <out-dir>:
   chai_errors.csv           candidates with an error (missing Chai output, parsing)
   final_consensus_hits.csv  step-05 consensus hits + rescued hits, with a 'validation' column
   final_consensus_hits.fasta
+
+Pass --afcyc-csv to join the step-04 AfCycDesign metrics (iPAE, Ca RMSD, pLDDT) onto
+every row, so the final file carries one line per design across all three stages:
+    --afcyc-csv <04 out>/afcyc_filter_summary.csv
 """
 import argparse
 import csv
 import glob
+import json
 import re
 from pathlib import Path
 
@@ -19,10 +24,32 @@ VALIDATION = {"chai_agrees_afcyc": "afcyc+chai (boltz disagrees)",
               "chai_agrees_boltz": "boltz+chai (afcyc disagrees)",
               "chai_agrees_both": "afcyc+boltz+chai (all within cutoff of chai)"}
 
+# step-05 (CyclicBoltz1) metrics carried onto every row, source column -> output column.
+# Every design in the final file therefore has its CyclicBoltz1 numbers, whether it got
+# there as a step-05 consensus hit or as a Chai rescue.
+CB_CARRY = [("rmsd_binder", "rmsd_boltz_vs_afcyc"), ("rmsd_target", "rmsd_target_boltz_vs_afcyc"),
+            ("iptm", "iptm_boltz"), ("ptm", "ptm_boltz"),
+            ("confidence_score", "confidence_score_boltz"),
+            ("complex_plddt", "complex_plddt_boltz"), ("complex_iplddt", "complex_iplddt_boltz")]
+
+# step-04 (AfCycDesign) metrics, source column -> output column. The step-04 summaries are
+# keyed on the relaxed-PDB stem, the same design key steps 05 and 06 use.
+AF_CARRY = [("rmsd", "rmsd_afcyc_vs_input"), ("ipae", "ipae_afcyc"), ("ipae_m0", "ipae_m0_afcyc"),
+            ("ipae_max", "ipae_max_afcyc"), ("plddt", "plddt_afcyc")]
+
+# Chai-1 metrics, source column in the task CSVs -> output column. Blank for consensus
+# hits, which were never submitted to Chai.
+CHAI_CARRY = [("agg_score", "agg_score_chai"), ("iptm", "iptm_chai"), ("ptm", "ptm_chai"),
+              ("rmsd_chai_vs_afcyc", "rmsd_chai_vs_afcyc"), ("rmsd_chai_vs_boltz", "rmsd_chai_vs_boltz"),
+              ("n_samples", "n_samples_chai"), ("n_samples_agree_afcyc", "n_samples_agree_afcyc"),
+              ("n_samples_agree_boltz", "n_samples_agree_boltz"), ("rmsd_cutoff", "rmsd_cutoff")]
+
 
 def read(path):
+    """CSV, or TSV when the file is named .tsv/.tab (04b can write either)."""
+    delim = "\t" if Path(path).suffix.lower() in (".tsv", ".tab") else ","
     with open(path, newline="") as fh:
-        return list(csv.DictReader(fh))
+        return list(csv.DictReader(fh, delimiter=delim))
 
 
 def main():
@@ -30,6 +57,11 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--cboltz-out", required=True)
     ap.add_argument("--expected-tasks", type=int, default=None)
+    ap.add_argument("--afcyc-csv", nargs="+", default=None, metavar="CSV",
+                    help="step-04 summary from 04b_merge_afcyc_csvs.py: normally the single "
+                         "all-rounds afcyc_filter_summary.csv, but several per-round files or "
+                         "a glob also work. .tsv is read as tab-separated. The iPAE / RMSD / "
+                         "pLDDT columns are joined onto every row by design name.")
     a = ap.parse_args()
     out, cb = Path(a.out_dir), Path(a.cboltz_out)
 
@@ -47,11 +79,49 @@ def main():
     if not rows:
         raise SystemExit("no Chai result rows found")
 
+    # backfill rmsd_cutoff for runs made before it became a column
+    cutoff = ""
+    pj = out / "params.json"
+    if pj.is_file():
+        try:
+            cutoff = str(json.loads(pj.read_text()).get("rmsd_cutoff", ""))
+        except (ValueError, OSError) as e:
+            print(f"[WARN] could not read {pj}: {e}")
+    if cutoff and not rows[0].get("rmsd_cutoff"):
+        print(f"[*] rmsd_cutoff missing from the task CSVs; using {cutoff} from params.json")
+        for r in rows:
+            r["rmsd_cutoff"] = cutoff
+    elif not cutoff and not rows[0].get("rmsd_cutoff"):
+        print("[WARN] no rmsd_cutoff in the task CSVs and no params.json; "
+              "the agreement cutoff used for this run is not recorded anywhere")
+
+    # step-04 join (optional)
+    afcyc, af_dupes = {}, 0
+    for pat in (a.afcyc_csv or []):
+        hits = sorted(glob.glob(pat)) or ([pat] if Path(pat).is_file() else [])
+        if not hits:
+            print(f"[WARN] --afcyc-csv {pat}: no such file")
+            continue
+        for f in hits:
+            n0 = len(afcyc)
+            for r in read(f):
+                if r.get("design"):
+                    af_dupes += r["design"] in afcyc
+                    afcyc[r["design"]] = r
+            print(f"[*] step-04: {len(afcyc) - n0} new design(s) from {Path(f).name}")
+    if af_dupes:
+        print(f"[WARN] {af_dupes} design name(s) appeared in more than one step-04 CSV; last wins")
+    if a.afcyc_csv and not afcyc:
+        raise SystemExit("--afcyc-csv given but no step-04 rows were read")
+
     boltz = {r["design"]: r for r in read(cb / "tiebreak_candidates.csv")}
     for r in rows:
         b = boltz.get(r["design"], {})
-        r["rmsd_boltz_vs_afcyc"] = b.get("rmsd_binder", "")
-        r["iptm_boltz"] = b.get("iptm", "")
+        for src, dst in CB_CARRY:
+            r[dst] = b.get(src, "")
+        af = afcyc.get(r["design"], {})
+        for src, dst in AF_CARRY:
+            r[dst] = af.get(src, "")
     fields = list(rows[0].keys())
 
     def write(name, subset, cols=None):
@@ -69,16 +139,30 @@ def main():
     write("rescued_hits.csv", rescued, fields + ["validation"])
     write("chai_errors.csv", [r for r in rows if r["error"]])
 
-    final_cols = ["design", "round", "sequence", "validation", "rmsd_boltz_vs_afcyc", "iptm_boltz",
-                  "rmsd_chai_vs_afcyc", "rmsd_chai_vs_boltz", "agg_score", "iptm"]
+    final_cols = (["design", "round", "sequence", "validation"]
+                  + [dst for _, dst in AF_CARRY] + [dst for _, dst in CB_CARRY]
+                  + [dst for _, dst in CHAI_CARRY])
     final = []
     for r in read(cb / "consensus_hits.csv"):
-        final.append({"design": r["design"], "round": r["round"], "sequence": r["sequence"],
-                      "validation": "afcyc+boltz", "rmsd_boltz_vs_afcyc": r["rmsd_binder"],
-                      "iptm_boltz": r["iptm"]})
+        row = {c: "" for c in final_cols}
+        row.update(design=r["design"], round=r["round"], sequence=r["sequence"],
+                   validation="afcyc+boltz")
+        for src, dst in CB_CARRY:
+            row[dst] = r.get(src, "")
+        af = afcyc.get(r["design"], {})
+        for src, dst in AF_CARRY:
+            row[dst] = af.get(src, "")
+        final.append(row)
     n_cons = len(final)
     for r in rescued:
-        final.append({**{k: r.get(k, "") for k in final_cols}, "iptm": r["iptm"]})
+        row = {c: "" for c in final_cols}
+        row.update(design=r["design"], round=r["round"], sequence=r["sequence"],
+                   validation=r["validation"])
+        for src, dst in CB_CARRY + AF_CARRY:
+            row[dst] = r.get(dst, "")
+        for src, dst in CHAI_CARRY:
+            row[dst] = r.get(src, "")
+        final.append(row)
     write("final_consensus_hits.csv", final, final_cols)
     with open(out / "final_consensus_hits.fasta", "w") as fh:
         for r in final:
@@ -90,6 +174,26 @@ def main():
     for k in ("chai_agrees_afcyc", "chai_agrees_boltz", "chai_agrees_both", "no_consensus"):
         print(f"  {k:20s} {c.get(k, 0)}")
     print(f"step-05 consensus {n_cons} + rescued {len(rescued)} = {len(final)} final hits")
+    if a.afcyc_csv:
+        matched = sum(1 for r in final if r["ipae_afcyc"] != "")
+        print(f"  step-04 join     {matched}/{len(final)} design(s) matched "
+              f"({len(afcyc)} row(s) available)")
+        if matched < len(final):
+            miss = [r["design"] for r in final if r["ipae_afcyc"] == ""]
+            print(f"[WARN] {len(miss)} design(s) with no step-04 row, e.g. {miss[:3]}. "
+                  f"Check that 04b was run over every round (it merges them all by default) "
+                  f"and that the design names match the relaxed-PDB stems.")
+    n_uniq = len({r["sequence"] for r in final})
+    print(f"  unique sequences  {n_uniq} ({len(final) - n_uniq} duplicate sequence(s) across designs)")
+    if cutoff:
+        print(f"  agreement cutoff  {cutoff} A")
+    failed = out / "logs"
+    nf = sum(sum(1 for l in open(f) if l.strip()) for f in glob.glob(str(failed / "chai_task*.failed")))
+    n_err = len(rows) - len(ok)
+    if nf or n_err:
+        print(f"[WARN] {n_err} candidate(s) with no usable Chai output (see chai_errors.csv); "
+              f"{nf} design(s) listed in logs/chai_task*.failed. These are dropped from the "
+              f"final file -- they are neither hits nor non-hits, just unscored.")
 
 
 if __name__ == "__main__":
