@@ -8,6 +8,14 @@ Writes in <out-dir>:
   chai_errors.csv           candidates with an error (missing Chai output, parsing)
   final_consensus_hits.csv  step-05 consensus hits + rescued hits, with a 'validation' column
   final_consensus_hits.fasta
+  final_unique_sequences.csv   one row per distinct sequence (best-ranked design kept,
+                               multiplicity and the other design names recorded)
+  final_unique_sequences.fasta
+
+The same sequence can be reached from several backbones or MPNN rounds. That is signal
+worth keeping -- an independently rediscovered macrocycle is a better bet than a
+singleton -- but you only want to order it once, so the unique-sequence file keeps the
+best instance and records how many designs produced it (n_designs) and which.
 
 Pass --afcyc-csv to join the step-04 AfCycDesign metrics (iPAE, Ca RMSD, pLDDT) onto
 every row, so the final file carries one line per design across all three stages:
@@ -45,6 +53,22 @@ CHAI_CARRY = [("agg_score", "agg_score_chai"), ("iptm", "iptm_chai"), ("ptm", "p
               ("n_samples_agree_boltz", "n_samples_agree_boltz"), ("rmsd_cutoff", "rmsd_cutoff")]
 
 
+def tier(validation):
+    """Lower is stronger evidence for the pose."""
+    if validation.startswith("afcyc+boltz+chai"):
+        return 0                       # all three models agree
+    if validation == "afcyc+boltz":
+        return 1                       # step-05 consensus
+    return 2                           # two-of-three rescue
+
+
+def fnum(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float("inf")
+
+
 def read(path):
     """CSV, or TSV when the file is named .tsv/.tab (04b can write either)."""
     delim = "\t" if Path(path).suffix.lower() in (".tsv", ".tab") else ","
@@ -57,6 +81,12 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--cboltz-out", required=True)
     ap.add_argument("--expected-tasks", type=int, default=None)
+    ap.add_argument("--no-dedup", action="store_true",
+                    help="skip final_unique_sequences.csv/.fasta")
+    ap.add_argument("--dedup-rank", choices=("ipae", "rmsd"), default="ipae",
+                    help="within an evidence tier, pick the kept design by lowest step-04 iPAE "
+                         "(default) or lowest CyclicBoltz1-vs-AfCycDesign binder RMSD. iPAE "
+                         "needs --afcyc-csv; without it the ranking falls back to rmsd.")
     ap.add_argument("--afcyc-csv", nargs="+", default=None, metavar="CSV",
                     help="step-04 summary from 04b_merge_afcyc_csvs.py: normally the single "
                          "all-rounds afcyc_filter_summary.csv, but several per-round files or "
@@ -139,7 +169,7 @@ def main():
     write("rescued_hits.csv", rescued, fields + ["validation"])
     write("chai_errors.csv", [r for r in rows if r["error"]])
 
-    final_cols = (["design", "round", "sequence", "validation"]
+    final_cols = (["design", "round", "sequence", "validation", "n_designs"]
                   + [dst for _, dst in AF_CARRY] + [dst for _, dst in CB_CARRY]
                   + [dst for _, dst in CHAI_CARRY])
     final = []
@@ -163,10 +193,42 @@ def main():
         for src, dst in CHAI_CARRY:
             row[dst] = r.get(src, "")
         final.append(row)
+    by_seq = {}
+    for r in final:
+        by_seq.setdefault(r["sequence"], []).append(r)
+    for r in final:
+        r["n_designs"] = len(by_seq[r["sequence"]])
+
     write("final_consensus_hits.csv", final, final_cols)
     with open(out / "final_consensus_hits.fasta", "w") as fh:
         for r in final:
             fh.write(f">{r['design']} {r['validation'].split(' ')[0]}\n{r['sequence']}\n")
+
+    # one row per distinct sequence: keep the strongest-evidence, best-scoring design
+    uniq_cols = final_cols + ["n_rounds", "rounds", "designs"]
+    uniq = []
+    rank_by = a.dedup_rank
+    if rank_by == "ipae" and not afcyc:
+        rank_by = "rmsd"
+    def rank(r):
+        primary = fnum(r["ipae_afcyc"]) if rank_by == "ipae" else fnum(r["rmsd_boltz_vs_afcyc"])
+        secondary = fnum(r["rmsd_boltz_vs_afcyc"]) if rank_by == "ipae" else fnum(r["ipae_afcyc"])
+        return (tier(r["validation"]), primary, secondary, r["design"])
+    for seq, group in by_seq.items():
+        group = sorted(group, key=rank)
+        best = dict(group[0])
+        rounds = sorted({g["round"] for g in group if g["round"]}, key=lambda x: (len(x), x))
+        best["n_rounds"] = len(rounds)
+        best["rounds"] = ";".join(rounds)
+        best["designs"] = ";".join(g["design"] for g in group)
+        uniq.append(best)
+    uniq.sort(key=rank)
+    if not a.no_dedup:
+        write("final_unique_sequences.csv", uniq, uniq_cols)
+        with open(out / "final_unique_sequences.fasta", "w") as fh:
+            for r in uniq:
+                fh.write(f">{r['design']} {r['validation'].split(' ')[0]} "
+                         f"n_designs={r['n_designs']} rounds={r['rounds']}\n{r['sequence']}\n")
 
     from collections import Counter
     c = Counter(r["verdict"] for r in ok)
@@ -183,8 +245,16 @@ def main():
             print(f"[WARN] {len(miss)} design(s) with no step-04 row, e.g. {miss[:3]}. "
                   f"Check that 04b was run over every round (it merges them all by default) "
                   f"and that the design names match the relaxed-PDB stems.")
-    n_uniq = len({r["sequence"] for r in final})
-    print(f"  unique sequences  {n_uniq} ({len(final) - n_uniq} duplicate sequence(s) across designs)")
+    print(f"  unique sequences  {len(uniq)} ({len(final) - len(uniq)} duplicate design(s) collapsed)")
+    if not a.no_dedup:
+        rep = sum(1 for r in uniq if r["n_designs"] > 1)
+        multi = sum(1 for r in uniq if r["n_rounds"] > 1)
+        top = max((r["n_designs"] for r in uniq), default=0)
+        print(f"  rediscovered      {rep} sequence(s) from >1 design ({multi} across >1 round), "
+              f"max {top} design(s) for one sequence")
+        print(f"  kept design       strongest validation tier, then lowest "
+              f"{'step-04 iPAE' if rank_by == 'ipae' else 'boltz-vs-afcyc RMSD'}"
+              + ("" if rank_by == a.dedup_rank else "  [iPAE unavailable without --afcyc-csv]"))
     if cutoff:
         print(f"  agreement cutoff  {cutoff} A")
     failed = out / "logs"
