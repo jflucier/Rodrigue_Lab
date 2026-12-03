@@ -17,14 +17,33 @@ aggregate score). The top-ranked sample's binder CA RMSD (target-fitted) is comp
    chai_agrees_afcyc / chai_agrees_boltz / chai_agrees_both / no_consensus
 Two of three models on one pose = rescued (majority vote).
 
-NOTE: Chai-1 has no cyclic-offset support: the binder is folded as a linear peptide, so
-its vote on the pose is weaker than CyclicBoltz1's. The target MSA is built once with
-the ColabFold server (prep job); binders run with a query-only MSA.
+CYCLIZATION (--cyclic): Chai-1 has no cyclic-offset support, so by default the binder is
+folded as a LINEAR peptide and its vote on the pose is weak. --cyclic writes a per-design
+restraints file declaring a head-to-tail covalent bond (binder C-term C -> N-term N) and
+passes it via --constraint-path. This changes the bond graph rather than adding a soft
+restraint. Caveat, from chai-lab's own examples/covalent_bonds/README.md: "Chai-1 was not
+trained on intra-chain bonds (e.g., disulfides), and we have not evaluated whether
+specifying such bond information yields expected behaviors." Treat --cyclic as an
+experiment to be validated, not a known-good setting -- see --control-from.
+
+VALIDATION (--control-from): the tiebreak set has no ground truth, so it cannot tell you
+whether --cyclic helps. Point --control-from at step-05's consensus_hits.csv to run the
+same machinery over designs where AfCycDesign and CyclicBoltz1 ALREADY agree on the pose.
+There, agreement is pose recovery against a defensible reference, so running the control
+with and without --cyclic measures whether cyclization actually improves Chai's poses:
+
+    # baseline and cyclic, same 100 designs, same seed
+    ... --out-dir <06 out>/control_linear --control-from <05 out>/consensus_hits.csv --control-n 100
+    ... --out-dir <06 out>/control_cyclic --control-from <05 out>/consensus_hits.csv --control-n 100 --cyclic
+
+The target MSA is built once with the ColabFold server (prep job); binders run with a
+query-only MSA.
 """
 import argparse
 import csv
 import json
 import math
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -60,6 +79,7 @@ MSA="${OUT}/msa/dir"
 PRED="${OUT}/chai_predictions"
 FASTA_DIR="${OUT}/fasta"
 USE_MPS=__USE_MPS__
+CYCLIC=__CYCLIC__
 MPS_BIND=""
 mkdir -p "${PRED}" "${FASTA_DIR}"
 
@@ -77,18 +97,27 @@ echo "=== Chai-1 task ${TID}: entries ${START}-${END} (${N_JOBS}) on $(hostname)
 : > "${OUT}/logs/chai_task${TID}.failed"
 
 run_design () {   # $1 design  $2 binder sequence
-    local D="$1" SEQ="$2"
+    local D="$1" SEQ="$2" CONSTRAINT_ARG="" RES=""
     [ -s "${PRED}/${D}/scores.model_idx_$((NS-1)).npz" ] && return 0   # resume
     printf '>protein|name=binder\n%s\n>protein|name=target\n%s\n' "${SEQ}" "${TARGET}" > "${FASTA_DIR}/${D}.fasta"
+    if [ "${CYCLIC}" -eq 1 ]; then
+        # head-to-tail macrocycle: C-terminal C bonded to N-terminal N, both in the binder
+        # (chain A = first fasta entry). res_idx = <1-letter residue><1-based position>.
+        RES="${FASTA_DIR}/${D}.restraints"
+        printf 'chainA,res_idxA,chainB,res_idxB,connection_type,confidence,min_distance_angstrom,max_distance_angstrom,comment,restraint_id\n' > "${RES}"
+        printf 'A,%s%d@C,A,%s1@N,covalent,1.0,0.0,0.0,head-to-tail,bond1\n' \
+            "${SEQ: -1}" "${#SEQ}" "${SEQ:0:1}" >> "${RES}"
+        CONSTRAINT_ARG="--constraint-path ${RES}"
+    fi
     rm -rf "${PRED}/${D}.tmp" "${PRED}/${D}"
     if apptainer run --nv -B "__CHAI_MODELS__" -B "__BIND_PATH__" ${TMPDIR:+-B "${TMPDIR}"} ${MPS_BIND} \
             "__CHAI_SIF__" fold "${FASTA_DIR}/${D}.fasta" "${PRED}/${D}.tmp" \
-            --msa-directory "${MSA}" \
+            --msa-directory "${MSA}" ${CONSTRAINT_ARG} \
             --num-diffn-samples ${NS} --num-trunk-recycles __RECYCLES__ \
             --num-diffn-timesteps __STEPS__ --seed __SEED__ __ESM_FLAG__ __EXTRA_ARGS__ < /dev/null \
         && [ -s "${PRED}/${D}.tmp/scores.model_idx_$((NS-1)).npz" ]; then
         mv "${PRED}/${D}.tmp" "${PRED}/${D}"
-        rm -f "${FASTA_DIR}/${D}.fasta"
+        rm -f "${FASTA_DIR}/${D}.fasta" ${RES:+"${RES}"}
     else
         echo "[WARN] chai failed for ${D}"
         echo "${D}" >> "${OUT}/logs/chai_task${TID}.failed"
@@ -221,6 +250,18 @@ def main():
     ap.add_argument("--binder-chain", default="A", help="binder chain in the relaxed input PDBs")
     ap.add_argument("--target-chain", default="B", help="target chain in the relaxed input PDBs")
     ap.add_argument("--max-candidates", type=int, default=None, help="cap, e.g. 10 for a smoke test")
+    ap.add_argument("--cyclic", action="store_true",
+                    help="declare a head-to-tail covalent bond on the binder via "
+                         "--constraint-path. Chai-1 is NOT trained on intra-chain bonds; "
+                         "validate with --control-from before trusting it.")
+    ap.add_argument("--control-from", default=None, metavar="CSV",
+                    help="positive control: build the candidate list from this CSV "
+                         "(normally <05 out>/consensus_hits.csv) instead of "
+                         "tiebreak_candidates.csv, so Chai is scored against poses "
+                         "AfCycDesign and CyclicBoltz1 already agree on.")
+    ap.add_argument("--control-n", type=int, default=100,
+                    help="designs to sample for --control-from (seeded by --seed, so the "
+                         "linear and cyclic arms get the same designs). 0 = all.")
     ap.add_argument("--queue", default="gh-bio")
     ap.add_argument("--bind-path", default="/net/nfs-bio")
     ap.add_argument("--chunk-size", type=int, default=60)
@@ -250,8 +291,11 @@ def main():
         if l.strip():
             d, p = l.split("\t")[:2]
             paths[d] = p
+    src = Path(a.control_from).resolve() if a.control_from else cb / "tiebreak_candidates.csv"
+    if not src.is_file():
+        sys.exit(f"No such candidate CSV: {src}")
     cands, no_path = [], 0
-    with open(cb / "tiebreak_candidates.csv", newline="") as fh:
+    with open(src, newline="") as fh:
         for r in csv.DictReader(fh):
             if r.get("error"):
                 continue
@@ -262,10 +306,14 @@ def main():
             cands.append((d, r["sequence"], paths[d]))
     if no_path:
         print(f"[WARN] {no_path} candidates without a relaxed PDB in hits.tsv; skipped")
+    if not cands:
+        sys.exit(f"No candidates in {src}.")
+    # Sample the control set reproducibly: both arms of the experiment must see the
+    # same designs, so the sample is seeded and taken before --max-candidates.
+    if a.control_from and a.control_n and a.control_n < len(cands):
+        cands = sorted(random.Random(a.seed).sample(cands, a.control_n))
     if a.max_candidates:
         cands = cands[:a.max_candidates]
-    if not cands:
-        sys.exit("No tiebreak candidates.")
     (out / "candidates.tsv").write_text("".join(f"{d}\t{s}\t{p}\n" for d, s, p in cands))
 
     tseq = chain_seq(cands[0][2], a.target_chain)
@@ -288,13 +336,16 @@ def main():
         "CHAI_SIF": Path(a.chai_sif).resolve(),
         "CHAI_MODELS": a.chai_models, "CHAI_PYTHON": a.chai_python, "BIND_PATH": a.bind_path,
         "SCRIPT_DIR": SCRIPT_DIR, "RECYCLES": a.trunk_recycles, "STEPS": a.diffn_steps, "SEED": a.seed,
-        "ESM_FLAG": esm_flag, "EXTRA_ARGS": a.extra_args,
+        "ESM_FLAG": esm_flag, "EXTRA_ARGS": a.extra_args, "CYCLIC": 1 if a.cyclic else 0,
         "BOLTZ_PRED_DIR": cb / "boltz_predictions",
         "AFCYC_ARG": f'--afcyc-pred-dir "{afcyc_pred}"' if afcyc_pred else "",
         "RMSD_CUTOFF": a.rmsd_cutoff, "N_TASKS": n_tasks, "MAX_CONC": a.max_concurrent,
     }
     (out / "params.json").write_text(json.dumps(
-        {"rmsd_cutoff": a.rmsd_cutoff, "num_samples": a.num_samples,
+        {"mode": "control" if a.control_from else "tiebreak",
+         "cyclic": a.cyclic, "candidate_source": str(src),
+         "control_n": a.control_n if a.control_from else None,
+         "rmsd_cutoff": a.rmsd_cutoff, "num_samples": a.num_samples,
          "trunk_recycles": a.trunk_recycles, "diffn_steps": a.diffn_steps, "seed": a.seed,
          "esm_embeddings": not a.no_esm, "extra_args": a.extra_args,
          "binder_chain": a.binder_chain, "target_chain": a.target_chain,
@@ -309,7 +360,15 @@ def main():
     sub.chmod(0o755)
 
     print("=" * 70)
-    print(f"Tiebreak candidates : {len(cands)}  ->  {n_tasks} array tasks (chunk {a.chunk_size})")
+    if a.control_from:
+        print(f"MODE                : POSITIVE CONTROL from {src.name} "
+              f"(seed {a.seed}; the same seed and --control-n give the same designs)")
+    print(f"{'Control' if a.control_from else 'Tiebreak'} candidates : {len(cands)}"
+          f"  ->  {n_tasks} array tasks (chunk {a.chunk_size})")
+    print(f"Binder topology     : {'CYCLIC (head-to-tail covalent bond)' if a.cyclic else 'LINEAR (no cyclization)'}")
+    if a.cyclic:
+        print("                      Chai-1 is not trained on intra-chain bonds -- validate "
+              "against a --control-from run before trusting these verdicts.")
     print(f"Workers/task        : {a.workers} (cpus {cpus}, mem {mem}, MPS {'on' if use_mps else 'off'}, time {a.time})")
     print(f"Chai settings       : {a.num_samples} samples, {a.trunk_recycles} recycles, "
           f"{a.diffn_steps} steps, ESM {'off' if a.no_esm else 'on'}")
@@ -319,7 +378,11 @@ def main():
     print(f"Boltz poses         : {cb / 'boltz_predictions'}")
     print(f"Target length       : {len(tseq)}")
     print(f"Launch              : bash {sub}      (smoke test: bash {sub} 1-1 with --max-candidates 10)")
-    print(f"Then                : python {SCRIPT_DIR}/06b_merge_chai_csvs.py {out} --cboltz-out {cb} --expected-tasks {n_tasks}")
+    if a.control_from:
+        print(f"Then                : the per-task CSVs under {out}/logs/ hold the recovery "
+              f"numbers; compare arms rather than running 06b (which expects a tiebreak run).")
+    else:
+        print(f"Then                : python {SCRIPT_DIR}/06b_merge_chai_csvs.py {out} --cboltz-out {cb} --expected-tasks {n_tasks}")
     print("=" * 70)
     if a.submit:
         subprocess.run(["bash", str(sub)], check=True)
