@@ -17,6 +17,16 @@ with interface-aware constraints. Chain A = macrocycle, chain B = target.
             <Reweight scoretype="approximate_buried_unsat_penalty" weight="5"/>
             <Set approximate_buried_unsat_penalty_burial_atomic_depth="3.5" />
             <Set approximate_buried_unsat_penalty_hbond_energy_threshold="-0.5" />
+            <!-- chainbreak scores the cutpoint virtual atoms (OVL1/OVL2/OVU1) that
+                 03b_fastrelax_worker.py creates via CUTPOINT_UPPER/CUTPOINT_LOWER.
+                 WITHOUT IT NOTHING PENALISES AN OPEN RING: declare_chemical_bond
+                 sets the topology, but FastRelax only closes what the score
+                 function charges it for. Omitting this left about 80% of Mcl1
+                 design models with an N-to-C gap above 1.5 A (a peptide bond is
+                 1.33 A), i.e. not macrocycles. Steps 4 and 5 cannot detect that,
+                 because AfCycDesign and CyclicBoltz1 impose cyclic encoding
+                 whatever the input geometry. -->
+            <Reweight scoretype="chainbreak" weight="2.0" />
             <Reweight scoretype="coordinate_constraint" weight="1" />
             <Reweight scoretype="atom_pair_constraint" weight="1" />
             <Reweight scoretype="dihedral_constraint" weight="1" />
