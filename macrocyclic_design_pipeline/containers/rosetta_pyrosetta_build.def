@@ -27,7 +27,7 @@ From: ubuntu:22.04
         clang llvm \
         python3 python3-dev python3-pip python-is-python3 \
         zlib1g-dev libbz2-dev \
-        wget curl ca-certificates
+        wget curl ca-certificates patchelf
     rm -rf /var/lib/apt/lists/*
 
     # --- Copy from bind-mounted host folder -------------------------------
@@ -80,6 +80,31 @@ From: ubuntu:22.04
     pip3 install --no-cache-dir /opt/pyrosetta_wheel/*.whl
 
     # --- Post-Build Size Optimization & Cleanup --------------------------
+    # --- Keep the shared libraries the binary links against ----------------
+    # rosetta_scripts is a ~47KB launcher dynamically linked against Rosetta's
+    # own libdevel/libprotocols/libbasic/libutility .so files, which live under
+    # source/build. The cleanup below deletes that tree to save space, so the
+    # libraries must be lifted out first or the binary cannot start at all
+    # ("error while loading shared libraries: libdevel.so"). Keeping only the
+    # .so files is far smaller than keeping all of source/build (which is mostly
+    # .o objects).
+    mkdir -p /opt/rosetta/lib
+    find /opt/rosetta/source/build -name '*.so' -o -name '*.so.*' \
+        | while read -r so; do cp -a "$so" /opt/rosetta/lib/ 2>/dev/null || true; done
+    N_SO=$(find /opt/rosetta/lib -name '*.so*' | wc -l)
+    if [ "$N_SO" -lt 4 ]; then
+        echo "FATAL: only $N_SO shared libraries found under source/build." >&2
+        echo "       rosetta_scripts needs libdevel/libprotocols/libbasic/libutility." >&2
+        exit 1
+    fi
+    echo "OK: preserved $N_SO shared libraries in /opt/rosetta/lib"
+    # Bake the lookup path into the binary so it works even where the container's
+    # %environment is not applied (some batch launchers).
+    if command -v patchelf > /dev/null 2>&1; then
+        patchelf --set-rpath /opt/rosetta/lib /opt/rosetta/bin/rosetta_scripts.linuxgccrelease \
+            && echo "OK: rpath set to /opt/rosetta/lib"
+    fi
+
     rm -rf /opt/rosetta/source/src/python/PyRosetta/build/CMakeFiles
     rm -rf /opt/rosetta/source/build/
     find /opt/rosetta/source/src/ -type f -name "*.o" -delete
@@ -106,13 +131,19 @@ From: ubuntu:22.04
         exit 1
     fi
     RS_OUT=$(ROSETTA3_DB=/opt/rosetta/database "$RS" -help 2>&1 || true)
-    if printf '%s' "$RS_OUT" | grep -qiE 'rosetta|usage|option|protocol'; then
+    case "$RS_OUT" in
+        *"error while loading shared libraries"*|*"cannot open shared object"*|*"No such file or directory"*)
+            RS_BAD=1 ;;
+        *) RS_BAD=0 ;;
+    esac
+    if [ "$RS_BAD" = 0 ] && printf '%s' "$RS_OUT" | grep -qiE 'rosetta|usage|option|protocol'; then
         echo "OK: $RS runs ($(stat -c %s "$RS") bytes)"
     else
         echo "WARN: $RS produced no recognisable Rosetta output. Not failing the" >&2
         echo "      build -- the file exists and is not a symlink. %test will judge." >&2
         printf '%s\n' "$RS_OUT" | head -10 >&2
-        ldd "$RS" 2>&1 | grep -i 'not found' >&2 || true
+        echo "      --- ldd ---" >&2
+        ldd "$RS" 2>&1 | head -20 >&2 || true
     fi
 
     # Safely strip only unneeded symbols from PyRosetta compiled .so libraries
@@ -121,6 +152,7 @@ From: ubuntu:22.04
 %environment
     export LC_ALL=C
     export PATH=/opt/rosetta/bin:$PATH
+    export LD_LIBRARY_PATH=/opt/rosetta/lib:$LD_LIBRARY_PATH
     export ROSETTA3_DB=/opt/rosetta/database
     export ROSETTA3=/opt/rosetta
 
@@ -134,9 +166,21 @@ From: ubuntu:22.04
     echo "found: $BIN"
     # -help exits non-zero on many Rosetta builds; judge by its output, not status.
     OUT=$("$BIN" -help 2>&1 || true)
+    # Check for a loader failure FIRST: "error while loading shared libraries:
+    # libprotocols.so" contains "protocol" and would pass the grep below.
+    case "$OUT" in
+        *"error while loading shared libraries"*|*"cannot open shared object"*)
+            echo "FAIL: $BIN cannot load its shared libraries:"
+            printf '%s\n' "$OUT" | head -5
+            echo "--- ldd ---"; ldd "$BIN" 2>&1 | head -20
+            echo "Rosetta links against libcore/libprotocols/libdevel in source/build;"
+            echo "deleting that directory leaves this ~47KB stub unable to start."
+            exit 1 ;;
+    esac
     printf '%s' "$OUT" | grep -qiE 'rosetta|usage|option|protocol' \
         || { echo "FAIL: $BIN produced no Rosetta output:"; printf '%s\n' "$OUT" | head -10; \
-             ldd "$BIN" 2>&1 | grep -i 'not found'; exit 1; }
+             ldd "$BIN" 2>&1 | head -20; exit 1; }
+    echo "    size: $(stat -c %s "$BIN") bytes"
     echo "OK: rosetta_scripts runs"
 
     echo "=== Rosetta database ==="

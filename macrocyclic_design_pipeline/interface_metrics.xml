@@ -14,7 +14,7 @@ of complexes disagree about which chain is which:
                                   chain on A)
   AfCycDesign predictions         target = A, macrocycle = B
                                   (run with target_chain='A',
-                                  binder_chain='B', as in Methods 2.3 -- the
+                                  binder_chain='B', as in Methods 2.3 — the
                                   paper's convention, and the one its XML
                                   listing assumes)
 

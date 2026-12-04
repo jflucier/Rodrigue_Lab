@@ -84,7 +84,7 @@ run_shard () {   # $1 shard tsv  $2 shard index
         __ROSETTA_PYTHON__ "__SCRIPT_DIR__/07_rosetta_metrics.py" \
         --jobs-tsv "$1" --out-csv "${OUT}/logs/rosetta_task${TID}.shard$2.csv" \
         --work-dir "${WORK}" --xml "__XML__" \
-        --rosetta-bin "__ROSETTA_BIN__" --extra-flags="__EXTRA_FLAGS__" \
+        --engine "__ENGINE__" --rosetta-bin "__ROSETTA_BIN__" --extra-flags="__EXTRA_FLAGS__" \
         --timeout __TIMEOUT__ __NOOUTPUT__ < /dev/null
 }
 
@@ -154,6 +154,10 @@ def main():
                     help="see the module docstring")
     ap.add_argument("--afcyc-pred-dir", default=None,
                     help="required with --pdb-source prediction")
+    ap.add_argument("--engine", choices=("binary", "pyrosetta"), default="binary",
+                    help="binary: rosetta_scripts (default). pyrosetta: run the XML "
+                         "in-process via XmlObjects -- needs no rosetta_scripts binary, "
+                         "useful when the container's is unusable.")
     ap.add_argument("--rosetta-bin", default="rosetta_scripts.linuxgccrelease",
                     help="binary name inside the container; the from-source scons build "
                          "in rosetta_pyrosetta_build.def has no '.default' infix")
@@ -230,7 +234,7 @@ def main():
 
     # Check the binary inside the image before writing a job array that would
     # otherwise fail identically on every task.
-    if not a.no_sif_check:
+    if not a.no_sif_check and a.engine == "binary":
         sif = str(Path(a.rosetta_sif).resolve())
         # Resolve to an ABSOLUTE path inside the image and bake that into the job
         # script. A bare name depends on PATH, and the PATH a login shell sees is
@@ -269,6 +273,18 @@ def main():
         else:
             print(f"[*] {a.rosetta_bin} found in the image")
         a.rosetta_bin = resolved          # absolute path goes into the job script
+    elif not a.no_sif_check:
+        sif = str(Path(a.rosetta_sif).resolve())
+        probe = subprocess.run(
+            ["apptainer", "exec", sif, "python3", "-c", "import pyrosetta"],
+            capture_output=True, text=True)
+        if probe.returncode != 0:
+            tail = (probe.stderr or "").strip().splitlines()
+            print(f"[FATAL] --engine pyrosetta but PyRosetta will not import in {sif}")
+            if tail:
+                print(f"        {tail[-1]}")
+            sys.exit(1)
+        print("[*] PyRosetta imports in the image")
 
     n_tasks = math.ceil(len(cands) / a.chunk_size)
     cpus = a.cpus or 1 * a.workers
@@ -277,13 +293,13 @@ def main():
         "OUT": out, "QUEUE": a.queue, "CPUS": cpus, "MEM": mem, "TIME": a.time,
         "CHUNK": a.chunk_size, "WORKERS": a.workers, "BIND_PATH": a.bind_path,
         "SCRIPT_DIR": SCRIPT_DIR, "ROSETTA_SIF": Path(a.rosetta_sif).resolve(),
-        "ROSETTA_BIN": a.rosetta_bin, "ROSETTA_PYTHON": a.rosetta_python,
+        "ROSETTA_BIN": a.rosetta_bin, "ROSETTA_PYTHON": a.rosetta_python, "ENGINE": a.engine,
         "XML": xml, "EXTRA_FLAGS": a.extra_flags, "TIMEOUT": a.timeout,
         "NOOUTPUT": "--nooutput" if a.no_pdb_output else "",
         "N_TASKS": n_tasks, "MAX_CONC": a.max_concurrent,
     }
     (out / "params.json").write_text(json.dumps(
-        {"designs_csv": str(src), "pdb_source": a.pdb_source,
+        {"designs_csv": str(src), "pdb_source": a.pdb_source, "engine": a.engine,
          "afcyc_pred_dir": str(pred_dir) if pred_dir else None,
          "cboltz_out": str(cb), "xml": str(xml), "rosetta_bin": a.rosetta_bin,
          "extra_flags": a.extra_flags, "timeout": a.timeout,
@@ -301,6 +317,9 @@ def main():
           f"({'relaxed design models from hits.tsv' if a.pdb_source == 'design' else pred_dir})")
     print(f"Workers/task        : {a.workers} (cpus {cpus}, mem {mem}, time {a.time}) -- CPU only, no GPU")
     print(f"Protocol            : {xml}  [flags: {a.extra_flags}]")
+    print(f"Engine              : {a.engine}"
+          + ("  (in-process PyRosetta; no rosetta_scripts binary needed)"
+             if a.engine == "pyrosetta" else f"  ({a.rosetta_bin})"))
     print(f"Metrics             : ddG, SAP (macrocycle), CMS -- NO cutoffs applied here")
     print(f"Launch              : bash {sub}      (smoke test: --max-designs 20, then bash {sub} 1-1)")
     print(f"Then                : python {SCRIPT_DIR}/07b_merge_rosetta_csvs.py {out} --expected-tasks {n_tasks}")

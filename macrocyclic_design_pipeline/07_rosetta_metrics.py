@@ -23,9 +23,19 @@ the macrocycle -- the same rule 02b_normalize_chains.py uses, and safe here
 because a macrocycle is 8-18 residues against a target of 70-300+. The
 detected letters go into the CSV so the choice is auditable, and
 --macrocycle-chain / --target-chain override the detection.
+
+ENGINES (--engine). "binary" shells out to rosetta_scripts, the default.
+"pyrosetta" runs the same XML in-process through PyRosetta's XmlObjects, the
+way 03b_fastrelax_worker.py already does for fast_relax_cyclize.xml. Use it
+when the container's rosetta_scripts is unusable -- notably when a recipe
+deletes source/build, which strands the ~47KB launcher without its
+libdevel/libprotocols/libbasic/libutility shared objects. PyRosetta carries
+its own copies, so it is unaffected. Results should agree; if you are
+comparing numbers across engines, check a handful of designs both ways first.
 """
 import argparse
 import csv
+import json
 import os
 import shutil
 import subprocess
@@ -156,6 +166,70 @@ def parse_score_file(path: Path):
     return out
 
 
+_PYROSETTA = {}
+
+
+def pyrosetta_protocol(a, macro, targ):
+    """Parse the XML once per (macro, target) chain pair and cache it.
+
+    PyRosetta has no -parser:script_vars equivalent on XmlObjects, so the
+    %%macro_chain%% / %%target_chain%% placeholders are substituted here before
+    parsing -- the same values the binary engine passes on the command line."""
+    key = (macro, targ)
+    if key in _PYROSETTA:
+        return _PYROSETTA[key]
+    if not _PYROSETTA:
+        import pyrosetta                                       # noqa: PLC0415
+        flags = f"{a.extra_flags} -mute all".strip()
+        pyrosetta.init(flags)
+        print(f"[*] PyRosetta initialised with: {flags}", flush=True)
+    from pyrosetta.rosetta.protocols.rosetta_scripts import XmlObjects  # noqa: PLC0415
+    xml = Path(a.xml).read_text()
+    for ph, val in (("%%macro_chain%%", macro), ("%%target_chain%%", targ)):
+        if ph not in xml:
+            raise RuntimeError(f"{ph} not found in {a.xml}; the XML must use script_vars")
+        xml = xml.replace(ph, val)
+    objs = XmlObjects.create_from_string(xml)
+    _PYROSETTA[key] = objs
+    return objs
+
+
+def run_one_pyrosetta(a, design, pdb, macro, targ):
+    """Run the protocol in-process and read filter/metric values off the pose."""
+    import pyrosetta                                           # noqa: PLC0415
+    work = Path(a.work_dir) / design
+    cache = work / "metrics.json"
+    if cache.is_file():                                        # resume
+        try:
+            return json.loads(cache.read_text()), 0.0
+        except ValueError:
+            shutil.rmtree(work, ignore_errors=True)
+    objs = pyrosetta_protocol(a, macro, targ)
+    t0 = time.time()
+    pose = pyrosetta.pose_from_pdb(str(pdb))
+    objs.get_mover("ParsedProtocol").apply(pose)
+    dt = time.time() - t0
+    scores = dict(pose.scores)
+    out, missing = {}, []
+    for src, dst in WANT.items():
+        hit = scores.get(src)
+        if hit is None:
+            k = next((k for k in scores if k.lower() == src.lower()), None)
+            hit = scores.get(k) if k else None
+        if hit is None:
+            missing.append(src)
+            continue
+        out[dst] = float(hit)
+    if missing:
+        raise RuntimeError(f"missing score(s) {missing} after ParsedProtocol; "
+                           f"pose carried {sorted(scores)}")
+    work.mkdir(parents=True, exist_ok=True)
+    cache.write_text(json.dumps(out))
+    if not a.nooutput:
+        pose.dump_pdb(str(work / f"{design}_0001.pdb"))
+    return out, dt
+
+
 def run_one(a, design, pdb, macro, targ):
     work = Path(a.work_dir) / design
     score = work / "score.sc"
@@ -198,6 +272,10 @@ def main():
     ap.add_argument("--out-csv", required=True)
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--xml", required=True, help="interface_metrics.xml")
+    ap.add_argument("--engine", choices=("binary", "pyrosetta"), default="binary",
+                    help="binary: shell out to rosetta_scripts (default). "
+                         "pyrosetta: run the XML in-process via XmlObjects, needing "
+                         "no rosetta_scripts binary at all.")
     ap.add_argument("--rosetta-bin", default="rosetta_scripts.linuxgccrelease")
     ap.add_argument("--extra-flags", default="-beta_nov16",
                     help="extra rosetta_scripts flags. -beta_nov16 is REQUIRED: the XML's "
@@ -211,12 +289,32 @@ def main():
     ap.add_argument("--target-chain", default=None)
     a = ap.parse_args()
 
-    a.rosetta_bin = resolve_binary(a.rosetta_bin)      # fail once, before the loop
-    print(f"[*] rosetta_scripts: {a.rosetta_bin}", flush=True)
-    db = os.environ.get("ROSETTA3_DB")
-    if db and not Path(db).is_dir():
-        print(f"[WARN] ROSETTA3_DB={db} does not exist in this container; Rosetta will "
-              f"fail to find its database.", flush=True)
+    if a.engine == "binary":
+        a.rosetta_bin = resolve_binary(a.rosetta_bin)   # fail once, before the loop
+        print(f"[*] rosetta_scripts: {a.rosetta_bin}", flush=True)
+        db = os.environ.get("ROSETTA3_DB")
+        if db and not Path(db).is_dir():
+            print(f"[WARN] ROSETTA3_DB={db} does not exist in this container; Rosetta "
+                  f"will fail to find its database.", flush=True)
+    else:
+        try:
+            import pyrosetta                                   # noqa: F401,PLC0415
+        except ImportError as e:
+            raise SystemExit(f"[FATAL] --engine pyrosetta but PyRosetta will not import: {e}")
+        print("[*] engine: pyrosetta (in-process XmlObjects)", flush=True)
+
+    # Validate the protocol before touching any design. A malformed XML (an
+    # illegal "--" inside a comment is an easy one to introduce) otherwise fails
+    # identically on every design, deep in Rosetta's parser.
+    try:
+        import xml.etree.ElementTree as ET                     # noqa: PLC0415
+        probe = Path(a.xml).read_text()
+        for ph in ("%%macro_chain%%", "%%target_chain%%"):
+            probe = probe.replace(ph, "A")
+        ET.fromstring(probe)
+    except ET.ParseError as e:
+        raise SystemExit(f"[FATAL] {a.xml} is not well-formed XML: {e}\n"
+                         f"          (note: '--' is illegal inside an XML comment)")
 
     jobs = []
     for line in Path(a.jobs_tsv).read_text().splitlines():
@@ -224,6 +322,13 @@ def main():
             parts = line.split("\t")
             jobs.append((parts[0], parts[1]))
     Path(a.work_dir).mkdir(parents=True, exist_ok=True)
+
+    # Written incrementally and flushed per design: the pyrosetta engine runs
+    # in-process, so a hard crash would otherwise discard every row in the shard.
+    out_fh = open(a.out_csv, "w", newline="")
+    writer = csv.DictWriter(out_fh, fieldnames=COLS, lineterminator="\n")
+    writer.writeheader()
+    out_fh.flush()
 
     rows, n_ok = [], 0
     for i, (design, pdb) in enumerate(jobs, 1):
@@ -235,7 +340,8 @@ def main():
             macro, targ, ml, tl = detect_chains(Path(pdb), a.macrocycle_chain, a.target_chain)
             row.update(macro_chain=macro, target_chain=targ,
                        macro_len=str(ml), target_len=str(tl))
-            metrics, dt = run_one(a, design, pdb, macro, targ)
+            runner = run_one_pyrosetta if a.engine == "pyrosetta" else run_one
+            metrics, dt = runner(a, design, pdb, macro, targ)
             row.update({k: f"{v:.4f}" for k, v in metrics.items()})
             row["seconds"] = f"{dt:.1f}"
             n_ok += 1
@@ -246,13 +352,12 @@ def main():
         if row["error"]:
             print(f"[WARN] {design}: {row['error']}", flush=True)
         rows.append(row)
+        writer.writerow(row)
+        out_fh.flush()
         if i % 10 == 0 or i == len(jobs):
             print(f"[*] {i}/{len(jobs)} done ({n_ok} scored)", flush=True)
 
-    with open(a.out_csv, "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=COLS, lineterminator="\n")
-        w.writeheader()
-        w.writerows(rows)
+    out_fh.close()
     chains = {(r["macro_chain"], r["target_chain"]) for r in rows if r["macro_chain"]}
     if len(chains) > 1:
         print(f"[WARN] mixed chain assignments across this shard: {sorted(chains)}. "

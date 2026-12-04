@@ -39,9 +39,21 @@ From: ./rosetta_pyrosetta.clean.sif
              ls -l /opt/rosetta/bin/ /opt/rosetta/source/bin/ 2>&1 || true; exit 1; }
     # -help exits non-zero on many Rosetta builds; judge by its output, not status.
     OUT=$("$BIN" -help 2>&1 || true)
+    # Check for a loader failure FIRST: "error while loading shared libraries:
+    # libprotocols.so" contains "protocol" and would pass the grep below.
+    case "$OUT" in
+        *"error while loading shared libraries"*|*"cannot open shared object"*)
+            echo "FAIL: $BIN cannot load its shared libraries:"
+            printf '%s\n' "$OUT" | head -5
+            echo "--- ldd ---"; ldd "$BIN" 2>&1 | head -20
+            echo "Rosetta links against libcore/libprotocols/libdevel in source/build;"
+            echo "deleting that directory leaves this ~47KB stub unable to start."
+            exit 1 ;;
+    esac
     printf '%s' "$OUT" | grep -qiE 'rosetta|usage|option|protocol' \
         || { echo "FAIL: $BIN produced no Rosetta output:"; printf '%s\n' "$OUT" | head -10; \
-             ldd "$BIN" 2>&1 | grep -i 'not found'; exit 1; }
+             ldd "$BIN" 2>&1 | head -20; exit 1; }
+    echo "    size: $(stat -c %s "$BIN") bytes"
     echo "OK: rosetta_scripts works ($BIN)"
 
     echo "=== Verify: PyRosetta ==="
