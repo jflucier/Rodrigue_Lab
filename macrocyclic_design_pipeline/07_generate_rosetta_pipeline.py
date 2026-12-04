@@ -251,7 +251,8 @@ def main():
             found = subprocess.run(
                 ["apptainer", "exec", sif, "sh", "-c",
                  "find /opt /usr/local -maxdepth 6 -name 'rosetta_scripts*' -type f "
-                 "2>/dev/null | head -10"],
+                 "-perm -u+x 2>/dev/null "
+                 "| grep -vE '/(demos|documentation|tests|unit)/' | head -10"],
                 capture_output=True, text=True).stdout.strip()
             print(f"[FATAL] {a.rosetta_bin!r} is not executable inside {sif}")
             if found:
@@ -268,10 +269,29 @@ def main():
                 print("        the %test output, or use the single-stage image.")
             print("        (--no-sif-check skips this check.)")
             sys.exit(1)
+        # Executable is necessary but not sufficient. rosetta_scripts is a small
+        # launcher linked against Rosetta's own .so files; if a recipe deleted
+        # source/build those are gone and the binary dies at exec time with
+        # "error while loading shared libraries". command -v cannot see that, so
+        # ask the loader before committing a whole job array to it.
+        missing = subprocess.run(
+            ["apptainer", "exec", sif, "sh", "-c",
+             f"ldd '{resolved}' 2>&1 | grep -i 'not found' || true"],
+            capture_output=True, text=True).stdout.strip()
+        if missing:
+            print(f"[FATAL] {resolved} is missing shared libraries inside {sif}:")
+            for line in missing.splitlines()[:8]:
+                print(f"          {line.strip()}")
+            print("        That is the small launcher without Rosetta's libcore/")
+            print("        libprotocols/libdevel, which a recipe that deletes")
+            print("        source/build leaves stranded. Either rebuild with the fixed")
+            print("        recipe (it preserves the .so files), or sidestep the binary")
+            print("        entirely with --engine pyrosetta, which needs none of them.")
+            sys.exit(1)
         if resolved != a.rosetta_bin:
-            print(f"[*] {a.rosetta_bin} -> {resolved} inside the image")
+            print(f"[*] {a.rosetta_bin} -> {resolved} inside the image; links cleanly")
         else:
-            print(f"[*] {a.rosetta_bin} found in the image")
+            print(f"[*] {a.rosetta_bin} found in the image and links cleanly")
         a.rosetta_bin = resolved          # absolute path goes into the job script
     elif not a.no_sif_check:
         sif = str(Path(a.rosetta_sif).resolve())
