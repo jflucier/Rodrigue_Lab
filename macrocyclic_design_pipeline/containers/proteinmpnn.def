@@ -1,6 +1,10 @@
 Bootstrap: localimage
 From: ./rosetta_pyrosetta.clean.sif
 
+# Build order: rosetta_pyrosetta_build.multistage.def -> rosetta_pyrosetta.clean.sif
+# -> this file -> proteinmpnn.sif. Rebuilding the base does NOT update this image;
+# rebuild it here too if you want them in step.
+
 %post
     export DEBIAN_FRONTEND=noninteractive
 
@@ -26,7 +30,14 @@ From: ./rosetta_pyrosetta.clean.sif
 %test
     set -e
     echo "=== Verify: rosetta_scripts ==="
-    /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease -help > /dev/null && echo "OK: rosetta_scripts works"
+    # Resolve via PATH, and never with [ -f ]: the base image keeps the real
+    # binary in /opt/rosetta/bin, because scons leaves only a symlink in
+    # source/bin pointing into source/build, which the base recipe deletes.
+    # Testing the old source/bin path here passed while that symlink dangled.
+    BIN=$(command -v rosetta_scripts.linuxgccrelease) \
+        || { echo "FAIL: rosetta_scripts not executable on PATH"; \
+             ls -l /opt/rosetta/bin/ /opt/rosetta/source/bin/ 2>&1 || true; exit 1; }
+    "$BIN" -help > /dev/null && echo "OK: rosetta_scripts works ($BIN)"
 
     echo "=== Verify: PyRosetta ==="
     python3 -c "import pyrosetta; pyrosetta.init('-mute all'); print('OK: PyRosetta version:', pyrosetta.version())"

@@ -31,16 +31,14 @@ From: ubuntu:22.04
     rm -rf /var/lib/apt/lists/*
 
     # --- Copy from bind-mounted host folder -------------------------------
+    # The bind mount exists only during the build, so the source has to live
+    # inside the image. 'cp -a' preserves symlinks as links and won't choke on
+    # broken ones.
     echo "Copying Rosetta source code from bind mount..."
     mkdir -p /opt/rosetta
     cp -a /mnt/. /opt/rosetta/
 
     pip3 install --no-cache-dir scons
-
-    echo "Copying Rosetta source code from bind mount..."
-    mkdir -p /opt/rosetta
-    # Using 'cp -a' preserves symlinks as links and won't crash on broken ones
-    cp -a /mnt/. /opt/rosetta/
 
     # --- Build Rosetta C++ Core (rosetta_scripts) ------------------------
     # cxx=gcc is explicit: clang is installed for the PyRosetta build below and
