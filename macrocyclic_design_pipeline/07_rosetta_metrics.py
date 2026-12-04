@@ -46,6 +46,43 @@ WANT = {"ddg": "ddg", "sap_score": "sap", "contact_molecular_surface": "cms",
         "total_score": "total_score"}
 
 
+def resolve_binary(name):
+    """Find the rosetta_scripts binary, or raise with what IS available.
+
+    A missing binary is a container problem, not a per-design problem: without
+    this the same FileNotFoundError is reported once per design and the real
+    cause (wrong name, wrong path, not copied into a multistage image) is
+    buried in hundreds of identical warnings."""
+    if "/" in name:
+        p = Path(name)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    else:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    found = []
+    for d in ("/opt/rosetta/source/bin", "/opt/rosetta/source/bin/bin", "/opt/rosetta/bin",
+              "/usr/local/bin", "/opt/rosetta"):
+        dp = Path(d)
+        if dp.is_dir():
+            found += [str(f) for f in sorted(dp.glob("rosetta_scripts*")) if f.is_file()]
+    for d in os.environ.get("PATH", "").split(":"):
+        if d and Path(d).is_dir():
+            found += [str(f) for f in sorted(Path(d).glob("rosetta_scripts*")) if f.is_file()]
+    found = sorted(set(found))
+    msg = [f"rosetta_scripts binary not found: {name!r}"]
+    if found:
+        msg.append("Binaries that ARE present (pass one via --rosetta-bin):")
+        msg += [f"    {f}" for f in found[:10]]
+    else:
+        msg.append("No rosetta_scripts* found in the usual places. Check the container: "
+                   "apptainer exec <sif> find /opt -maxdepth 6 -name 'rosetta_scripts*'")
+        msg.append("A multistage build can silently omit it, and a scons build with clang "
+                   "names it .linuxclangrelease rather than .linuxgccrelease.")
+    raise SystemExit("[FATAL] " + "\n          ".join(msg))
+
+
 def chain_lengths(pdb: Path):
     """Residue count per chain, from ATOM records only (order preserved)."""
     seen, order = {}, []
@@ -173,6 +210,13 @@ def main():
                     help="override chain detection (default: the shorter chain)")
     ap.add_argument("--target-chain", default=None)
     a = ap.parse_args()
+
+    a.rosetta_bin = resolve_binary(a.rosetta_bin)      # fail once, before the loop
+    print(f"[*] rosetta_scripts: {a.rosetta_bin}", flush=True)
+    db = os.environ.get("ROSETTA3_DB")
+    if db and not Path(db).is_dir():
+        print(f"[WARN] ROSETTA3_DB={db} does not exist in this container; Rosetta will "
+              f"fail to find its database.", flush=True)
 
     jobs = []
     for line in Path(a.jobs_tsv).read_text().splitlines():

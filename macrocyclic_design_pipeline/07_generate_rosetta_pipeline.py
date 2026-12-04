@@ -174,6 +174,8 @@ def main():
     ap.add_argument("--mem", default=None, help="default 2G x workers")
     ap.add_argument("--cpus", type=int, default=None, help="default 1 x workers")
     ap.add_argument("--submit", action="store_true")
+    ap.add_argument("--no-sif-check", action="store_true",
+                    help="skip the pre-submit check that --rosetta-bin exists in the image")
     a = ap.parse_args()
 
     cb, out = Path(a.cboltz_out).resolve(), Path(a.out_dir).resolve()
@@ -225,6 +227,48 @@ def main():
     if a.max_designs:
         cands = cands[:a.max_designs]
     (out / "candidates.tsv").write_text("".join(f"{d}\t{p}\n" for d, p in cands))
+
+    # Check the binary inside the image before writing a job array that would
+    # otherwise fail identically on every task.
+    if not a.no_sif_check:
+        sif = str(Path(a.rosetta_sif).resolve())
+        # Resolve to an ABSOLUTE path inside the image and bake that into the job
+        # script. A bare name depends on PATH, and the PATH a login shell sees is
+        # not necessarily the one the batch job's container sees -- that mismatch
+        # fails at run time, once per design, after the array is already queued.
+        probe = subprocess.run(
+            ["apptainer", "exec", sif, "sh", "-c",
+             f'command -v "{a.rosetta_bin}" 2>/dev/null || '
+             f'{{ [ -x "{a.rosetta_bin}" ] && printf "%s\\n" "{a.rosetta_bin}"; }}'],
+            capture_output=True, text=True)
+        resolved = (probe.stdout or "").strip().splitlines()
+        resolved = resolved[-1].strip() if resolved else ""
+        if probe.returncode != 0 or not resolved:
+            found = subprocess.run(
+                ["apptainer", "exec", sif, "sh", "-c",
+                 "find /opt /usr/local -maxdepth 6 -name 'rosetta_scripts*' -type f "
+                 "2>/dev/null | head -10"],
+                capture_output=True, text=True).stdout.strip()
+            print(f"[FATAL] {a.rosetta_bin!r} is not executable inside {sif}")
+            if found:
+                print("        rosetta_scripts binaries present in that image:")
+                for l in found.splitlines():
+                    print(f"          {l}")
+                print("        Re-run with --rosetta-bin pointing at one of those.")
+            else:
+                print("        No rosetta_scripts* found in that image at all. A multistage")
+                print("        build can omit it silently: the strip step in")
+                print("        rosetta_pyrosetta_build.multistage.def is guarded by")
+                print("        'if [ -f ... ]', so a differently-named binary (clang builds")
+                print("        produce .linuxclangrelease) leaves the build green. Check")
+                print("        the %test output, or use the single-stage image.")
+            print("        (--no-sif-check skips this check.)")
+            sys.exit(1)
+        if resolved != a.rosetta_bin:
+            print(f"[*] {a.rosetta_bin} -> {resolved} inside the image")
+        else:
+            print(f"[*] {a.rosetta_bin} found in the image")
+        a.rosetta_bin = resolved          # absolute path goes into the job script
 
     n_tasks = math.ceil(len(cands) / a.chunk_size)
     cpus = a.cpus or 1 * a.workers

@@ -9,6 +9,7 @@ Stage: devel
     NUM_JOBS=8
 
 %post
+    set -e
     export DEBIAN_FRONTEND=noninteractive
 
     # --- System Permissions Workaround ---
@@ -33,8 +34,40 @@ Stage: devel
     pip3 install --no-cache-dir scons
 
     # --- Build Rosetta C++ Core ---
+    # cxx=gcc is explicit: clang is installed for the PyRosetta build below, and
+    # letting scons choose would silently produce .linuxclangrelease instead.
     cd /opt/rosetta/source
-    ./scons.py -j{{ NUM_JOBS }} mode=release rosetta_scripts
+    ./scons.py -j{{ NUM_JOBS }} mode=release cxx=gcc rosetta_scripts
+
+    # --- Flatten the binary for the deploy stage -------------------------------
+    # scons writes the real executable under source/build/... and leaves a SYMLINK
+    # in source/bin/. Copying only source/bin into the deploy stage therefore
+    # copies dangling symlinks: `ls -l` shows them, `find` finds them, and every
+    # run dies with "No such file or directory". Resolve them here with `cp -L`
+    # so a real file is what gets copied, and fail loudly if it is missing rather
+    # than leaving a green build with no binary in it.
+    mkdir -p /opt/rosetta/bin
+    SRC=""
+    for c in /opt/rosetta/source/bin/rosetta_scripts.default.linuxgccrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.default.linuxclangrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.linuxclangrelease ; do
+        if [ -e "$c" ]; then SRC="$c"; break; fi
+    done
+    if [ -z "$SRC" ]; then
+        echo "FATAL: no rosetta_scripts binary after the scons build. Found:" >&2
+        ls -l /opt/rosetta/source/bin/ >&2 || true
+        exit 1
+    fi
+    cp -L "$SRC" /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    chmod +x /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    # keep the ".default." spelling working too, as a real file
+    ln -sf rosetta_scripts.linuxgccrelease \
+        /opt/rosetta/bin/rosetta_scripts.default.linuxgccrelease
+    strip --strip-unneeded /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    /opt/rosetta/bin/rosetta_scripts.linuxgccrelease -help > /dev/null 2>&1 \
+        || { echo "FATAL: flattened binary does not run" >&2; exit 1; }
+    echo "OK: flattened $SRC -> /opt/rosetta/bin/rosetta_scripts.linuxgccrelease"
 
     # --- Build and Install PyRosetta ---
     cd /opt/rosetta/source/src/python/PyRosetta
@@ -43,10 +76,6 @@ Stage: devel
     python3 build.py -j{{ NUM_JOBS }} --create-wheel /opt/pyrosetta_wheel
     pip3 install --no-cache-dir /opt/pyrosetta_wheel/*.whl
 
-    # --- Surgical Strip to reduce size before copying ---
-    if [ -f "/opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease" ]; then
-        strip --strip-unneeded /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease
-    fi
     find /usr/local/lib/python3.10/dist-packages/pyrosetta/ -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
 
 
@@ -60,30 +89,43 @@ Stage: deploy
 %post
     export DEBIAN_FRONTEND=noninteractive
 
-    # Install only minimal production dependencies needed to run the software
+    # Runtime only. libstdc++6/libgomp1 are what the stripped Rosetta binary
+    # still links against; zlib/bz2 runtime libs come in with them.
     apt-get update && apt-get install -y \
         python3 python3-pip python-is-python3 \
-        zlib1g-dev libbz2-dev \
-        libgomp1 \
+        libstdc++6 libgomp1 zlib1g libbz2-1.0 \
         ca-certificates
     rm -rf /var/lib/apt/lists/*
 
 %files from devel
-    # Only copy the final compiled application directories from Stage 1 [1]
-    /opt/rosetta/source/bin /opt/rosetta/source/bin
+    # /opt/rosetta/bin holds the DEREFERENCED binary (see stage 1). Do not copy
+    # /opt/rosetta/source/bin here -- those are symlinks into source/build, which
+    # this stage deliberately does not carry.
+    /opt/rosetta/bin /opt/rosetta/bin
     /opt/rosetta/database /opt/rosetta/database
     /usr/local/lib/python3.10/dist-packages /usr/local/lib/python3.10/dist-packages
 
 %environment
     export LC_ALL=C
-    export PATH=/opt/rosetta/source/bin:$PATH
+    export PATH=/opt/rosetta/bin:$PATH
     export ROSETTA3_DB=/opt/rosetta/database
     export ROSETTA3=/opt/rosetta
 
 %test
     set -e
     echo "=== rosetta_scripts binary ==="
-    /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease -help > /dev/null && echo "OK: rosetta_scripts runs"
+    # command -v, not [ -f ]: a dangling symlink passes -f in the stage that
+    # built it and fails only at run time, which is the bug this recipe had.
+    BIN=$(command -v rosetta_scripts.linuxgccrelease) \
+        || { echo "FAIL: rosetta_scripts.linuxgccrelease not executable on PATH"; \
+             ls -l /opt/rosetta/bin/ || true; exit 1; }
+    echo "found: $BIN"
+    [ -L "$BIN" ] && [ ! -e "$BIN" ] && { echo "FAIL: dangling symlink"; exit 1; }
+    "$BIN" -help > /dev/null && echo "OK: rosetta_scripts runs"
+
+    echo "=== Rosetta database ==="
+    [ -d /opt/rosetta/database/chemical ] \
+        && echo "OK: database present" || { echo "FAIL: no database"; exit 1; }
 
     echo "=== PyRosetta import ==="
     python3 -c "import pyrosetta; pyrosetta.init('-mute all'); print('OK: PyRosetta version:', pyrosetta.version())"

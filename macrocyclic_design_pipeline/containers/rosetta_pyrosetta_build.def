@@ -43,8 +43,36 @@ From: ubuntu:22.04
     cp -a /mnt/. /opt/rosetta/
 
     # --- Build Rosetta C++ Core (rosetta_scripts) ------------------------
+    # cxx=gcc is explicit: clang is installed for the PyRosetta build below and
+    # letting scons choose would silently produce .linuxclangrelease instead.
     cd /opt/rosetta/source
-    ./scons.py -j{{ NUM_JOBS }} mode=release rosetta_scripts
+    ./scons.py -j{{ NUM_JOBS }} mode=release cxx=gcc rosetta_scripts
+
+    # --- Flatten the binary BEFORE the cleanup below ----------------------
+    # scons puts the real executable under source/build/... and leaves only a
+    # SYMLINK in source/bin/. The cleanup step further down deletes
+    # source/build/, which would leave that symlink dangling: `ls` still shows
+    # it, `-f` tests false (so the strip below is skipped without a word), and
+    # every run dies with "No such file or directory". Resolve it to a real
+    # file here, and fail the build rather than ship an image with no binary.
+    mkdir -p /opt/rosetta/bin
+    SRC=""
+    for c in /opt/rosetta/source/bin/rosetta_scripts.default.linuxgccrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.default.linuxclangrelease \
+             /opt/rosetta/source/bin/rosetta_scripts.linuxclangrelease ; do
+        if [ -e "$c" ]; then SRC="$c"; break; fi
+    done
+    if [ -z "$SRC" ]; then
+        echo "FATAL: no rosetta_scripts binary after the scons build. bin/ holds:" >&2
+        ls -l /opt/rosetta/source/bin/ >&2 || true
+        exit 1
+    fi
+    cp -L "$SRC" /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    chmod +x /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    ln -sf rosetta_scripts.linuxgccrelease \
+        /opt/rosetta/bin/rosetta_scripts.default.linuxgccrelease
+    echo "OK: flattened $SRC -> /opt/rosetta/bin/rosetta_scripts.linuxgccrelease"
 
     # --- Build and Install PyRosetta -------------------------------------
     cd /opt/rosetta/source/src/python/PyRosetta
@@ -60,23 +88,36 @@ From: ubuntu:22.04
     find /opt/rosetta/source/src/ -type f -name "*.os" -delete
     find /opt/rosetta/source/src/ -type f -name "*.a" -delete
 
-    if [ -f "/opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease" ]; then
-        strip --strip-unneeded /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease
-    fi
+    # The symlinks in source/bin are dangling now that source/build is gone.
+    # Remove them so nothing resolves the old path by accident; the real binary
+    # lives in /opt/rosetta/bin and is first on PATH.
+    rm -f /opt/rosetta/source/bin/rosetta_scripts.*
+    strip --strip-unneeded /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    /opt/rosetta/bin/rosetta_scripts.linuxgccrelease -help > /dev/null 2>&1 \
+        || { echo "FATAL: binary does not run after strip" >&2; exit 1; }
 
     # Safely strip only unneeded symbols from PyRosetta compiled .so libraries
     find /usr/local/lib/python3.10/dist-packages/pyrosetta/ -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
 
 %environment
     export LC_ALL=C
-    export PATH=/opt/rosetta/source/bin:$PATH
+    export PATH=/opt/rosetta/bin:$PATH
     export ROSETTA3_DB=/opt/rosetta/database
     export ROSETTA3=/opt/rosetta
 
 %test
     set -e
     echo "=== rosetta_scripts binary ==="
-    /opt/rosetta/source/bin/rosetta_scripts.linuxgccrelease -help > /dev/null && echo "OK: rosetta_scripts runs"
+    # command -v, not [ -f ]: -f follows a symlink and passes in the stage that
+    # built it, which is exactly how the dangling-symlink bug stayed hidden.
+    BIN=$(command -v rosetta_scripts.linuxgccrelease) \
+        || { echo "FAIL: not executable on PATH"; ls -l /opt/rosetta/bin/ || true; exit 1; }
+    echo "found: $BIN"
+    "$BIN" -help > /dev/null && echo "OK: rosetta_scripts runs"
+
+    echo "=== Rosetta database ==="
+    [ -d /opt/rosetta/database/chemical ] && echo "OK: database present" \
+        || { echo "FAIL: no database"; exit 1; }
 
     echo "=== PyRosetta import ==="
     python3 -c "import pyrosetta; pyrosetta.init('-mute all'); print('OK: PyRosetta version:', pyrosetta.version())"
@@ -87,7 +128,7 @@ From: ubuntu:22.04
 %help
     Rosetta (rosetta_scripts binary, release mode) + PyRosetta, built from
     source. Used by the macrocycle pipeline's steps 3 (FastRelax +
-    PeptideCyclizeMover) and 5 (Rosetta ddG/SAP/CMS interface metrics).
+    PeptideCyclizeMover) and 7 (Rosetta ddG/SAP/CMS interface metrics).
 
     Run rosetta_scripts:
         apptainer exec rosetta_pyrosetta.sif rosetta_scripts.linuxgccrelease -parser:protocol my.xml ...
@@ -95,7 +136,7 @@ From: ubuntu:22.04
     Run a PyRosetta script:
         apptainer exec rosetta_pyrosetta.sif python3 my_relax_script.py
 
-    Note the binary name has no ".default" infix (that's specific to
-    RosettaCommons' prebuilt binary bundles) -- it's
-    rosetta_scripts.linuxgccrelease here, not rosetta_scripts.default.linuxgccrelease.
-    Update --rosetta-bin in scripts/05_rosetta_filter.py accordingly.
+    The binary lives at /opt/rosetta/bin/rosetta_scripts.linuxgccrelease (a real
+    file, not a symlink into source/build, which the cleanup step deletes) and
+    that directory is first on PATH. Pass it to step 7 as:
+        --rosetta-bin /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
