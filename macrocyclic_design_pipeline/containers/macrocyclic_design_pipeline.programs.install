@@ -50,6 +50,14 @@ singularity build --fakeroot \
 --bind /home/jflucier/programs/rosetta:/mnt \
 rosetta_pyrosetta.sif rosetta_pyrosetta_build.def
 
+singularity build --fakeroot --sandbox rosetta_pyrosetta.dir \
+  --build-arg NUM_JOBS=16 \
+  --bind /home/jflucier/programs/rosetta:/mnt \
+  rosetta_pyrosetta_build.def
+
+# poke at it, then seal it into a SIF without recompiling:
+singularity build --fakeroot rosetta_pyrosetta.sif rosetta_pyrosetta.dir
+
 # build mpnn
 singularity build --fakeroot proteinmpnn.sif proteinmpnn.def
 # test

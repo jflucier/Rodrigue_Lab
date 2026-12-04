@@ -91,8 +91,29 @@ From: ubuntu:22.04
     # lives in /opt/rosetta/bin and is first on PATH.
     rm -f /opt/rosetta/source/bin/rosetta_scripts.*
     strip --strip-unneeded /opt/rosetta/bin/rosetta_scripts.linuxgccrelease
-    /opt/rosetta/bin/rosetta_scripts.linuxgccrelease -help > /dev/null 2>&1 \
-        || { echo "FATAL: binary does not run after strip" >&2; exit 1; }
+    # Smoke-test the flattened binary. Deliberately NOT fatal: the dangling-symlink
+    # bug this recipe exists to prevent is already caught above by cp -L plus the
+    # size/symlink test, and a false negative here would discard a multi-hour
+    # compile. Two traps make a naive check unreliable:
+    #   * %environment is NOT applied during %post, so ROSETTA3_DB must be set here;
+    #   * rosetta_scripts -help exits non-zero on many builds, so the exit status
+    #     says nothing -- judge by whether the loader produced Rosetta output.
+    # The authoritative check lives in %test, where %environment IS applied.
+    RS=/opt/rosetta/bin/rosetta_scripts.linuxgccrelease
+    if [ ! -s "$RS" ] || [ -L "$RS" ]; then
+        echo "FATAL: $RS is empty or still a symlink -- cp -L did not produce a real file" >&2
+        ls -l /opt/rosetta/bin/ >&2 || true
+        exit 1
+    fi
+    RS_OUT=$(ROSETTA3_DB=/opt/rosetta/database "$RS" -help 2>&1 || true)
+    if printf '%s' "$RS_OUT" | grep -qiE 'rosetta|usage|option|protocol'; then
+        echo "OK: $RS runs ($(stat -c %s "$RS") bytes)"
+    else
+        echo "WARN: $RS produced no recognisable Rosetta output. Not failing the" >&2
+        echo "      build -- the file exists and is not a symlink. %test will judge." >&2
+        printf '%s\n' "$RS_OUT" | head -10 >&2
+        ldd "$RS" 2>&1 | grep -i 'not found' >&2 || true
+    fi
 
     # Safely strip only unneeded symbols from PyRosetta compiled .so libraries
     find /usr/local/lib/python3.10/dist-packages/pyrosetta/ -name "*.so" -exec strip --strip-unneeded {} + 2>/dev/null || true
@@ -111,7 +132,12 @@ From: ubuntu:22.04
     BIN=$(command -v rosetta_scripts.linuxgccrelease) \
         || { echo "FAIL: not executable on PATH"; ls -l /opt/rosetta/bin/ || true; exit 1; }
     echo "found: $BIN"
-    "$BIN" -help > /dev/null && echo "OK: rosetta_scripts runs"
+    # -help exits non-zero on many Rosetta builds; judge by its output, not status.
+    OUT=$("$BIN" -help 2>&1 || true)
+    printf '%s' "$OUT" | grep -qiE 'rosetta|usage|option|protocol' \
+        || { echo "FAIL: $BIN produced no Rosetta output:"; printf '%s\n' "$OUT" | head -10; \
+             ldd "$BIN" 2>&1 | grep -i 'not found'; exit 1; }
+    echo "OK: rosetta_scripts runs"
 
     echo "=== Rosetta database ==="
     [ -d /opt/rosetta/database/chemical ] && echo "OK: database present" \

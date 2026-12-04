@@ -37,7 +37,12 @@ From: ./rosetta_pyrosetta.clean.sif
     BIN=$(command -v rosetta_scripts.linuxgccrelease) \
         || { echo "FAIL: rosetta_scripts not executable on PATH"; \
              ls -l /opt/rosetta/bin/ /opt/rosetta/source/bin/ 2>&1 || true; exit 1; }
-    "$BIN" -help > /dev/null && echo "OK: rosetta_scripts works ($BIN)"
+    # -help exits non-zero on many Rosetta builds; judge by its output, not status.
+    OUT=$("$BIN" -help 2>&1 || true)
+    printf '%s' "$OUT" | grep -qiE 'rosetta|usage|option|protocol' \
+        || { echo "FAIL: $BIN produced no Rosetta output:"; printf '%s\n' "$OUT" | head -10; \
+             ldd "$BIN" 2>&1 | grep -i 'not found'; exit 1; }
+    echo "OK: rosetta_scripts works ($BIN)"
 
     echo "=== Verify: PyRosetta ==="
     python3 -c "import pyrosetta; pyrosetta.init('-mute all'); print('OK: PyRosetta version:', pyrosetta.version())"
