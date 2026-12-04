@@ -43,8 +43,8 @@ import sys
 import time
 from pathlib import Path
 
-COLS = ["design", "ddg", "sap", "cms", "total_score", "macro_chain", "target_chain",
-        "macro_len", "target_len", "seconds", "pdb", "error"]
+COLS = ["design", "ddg", "sap", "cms", "total_score", "terminus_gap", "macro_chain",
+        "target_chain", "macro_len", "target_len", "seconds", "pdb", "error"]
 
 MAX_MACROCYCLE_LEN = 40     # a macrocycle is 8-18 residues; well past this and the
                             # shorter-chain rule is probably picking the wrong chain
@@ -54,6 +54,12 @@ MAX_MACROCYCLE_LEN = 40     # a macrocycle is 8-18 residues; well past this and 
 # interface_metrics.xml.
 WANT = {"ddg": "ddg", "sap_score": "sap", "contact_molecular_surface": "cms",
         "total_score": "total_score"}
+
+# total_score is written by the binary engine's JobDistributor into score.sc, but
+# ParsedProtocol never puts it on the pose, so the in-process engine legitimately
+# has no value for it. It is not one of the three metrics this step exists to
+# produce, so its absence must not fail a design.
+OPTIONAL = {"total_score"}
 
 
 def resolve_binary(name):
@@ -138,11 +144,14 @@ def parse_score_file(path: Path):
     lines = [l for l in path.read_text().splitlines() if l.startswith("SCORE:")]
     if not lines:
         raise RuntimeError("no SCORE: lines")
-    header = next((l for l in lines if "total_score" in l and "description" in l), None)
+    # The header is the SCORE: line naming the columns; "description" is always
+    # last in a Rosetta scorefile. Do not key this on total_score -- it is optional
+    # (see OPTIONAL above), so requiring it here would reject a valid file.
+    header = next((l for l in lines if "description" in l), None)
     if header is None:
-        raise RuntimeError("no SCORE: header line")
+        raise RuntimeError(f"no SCORE: header line; first line was {lines[0][:120]!r}")
     cols = header.split()[1:]
-    data = [l for l in lines if l is not header and "total_score" not in l]
+    data = [l for l in lines if l is not header]
     if not data:
         raise RuntimeError("header but no data row")
     vals = data[-1].split()[1:]
@@ -160,6 +169,7 @@ def parse_score_file(path: Path):
             out[dst] = float(hit)
         except ValueError:
             missing.append(src)
+    missing = [m for m in missing if m not in OPTIONAL]
     if missing:
         raise RuntimeError(f"missing/unparsable column(s) {missing}; "
                            f"score.sc had {sorted(row)}")
@@ -194,6 +204,40 @@ def pyrosetta_protocol(a, macro, targ):
     return objs
 
 
+def cyclize_macrocycle(a, pose, macro):
+    """Declare the head-to-tail bond explicitly, as 03b_fastrelax_worker.py does.
+
+    The design models were relaxed with this bond in place, but PDB files do not
+    record it, so re-loading gives Rosetta an open-chain peptide. Leaving the XML's
+    PeptideCyclizeMover to work it out fails on some backbones with
+    "Assertion `res2.is_bonded(res1)` failed" deep in CountPairFactory during
+    scoring. Declaring the bond plus the CUTPOINT variants up front is the same
+    bypass step 3 already relies on. Returns the terminus gap in Angstrom."""
+    import pyrosetta                                           # noqa: PLC0415
+    from pyrosetta.rosetta.core import conformation as core_conformation  # noqa: PLC0415
+    from pyrosetta.rosetta.core import chemical as core_chemical          # noqa: PLC0415
+    chain_id = pyrosetta.rosetta.core.pose.get_chain_id_from_chain(macro, pose)
+    begin = pose.conformation().chain_begin(chain_id)
+    end = pose.conformation().chain_end(chain_id)
+    gap = (pose.residue(begin).xyz("N") - pose.residue(end).xyz("C")).norm()
+    if gap > a.max_terminus_gap:
+        raise RuntimeError(
+            f"macrocycle termini {gap:.2f} A apart (N of residue {begin} to C of "
+            f"residue {end}); a peptide bond is ~1.33 A. This backbone was never "
+            f"closed, so it is a bad sample rather than a scoring failure "
+            f"(raise --max-terminus-gap to score it anyway)")
+    pose.conformation().declare_chemical_bond(begin, "N", end, "C")
+    core_conformation.add_variant_type_to_conformation_residue(
+        pose.conformation(), core_chemical.VariantType.CUTPOINT_UPPER, begin)
+    core_conformation.add_variant_type_to_conformation_residue(
+        pose.conformation(), core_chemical.VariantType.CUTPOINT_LOWER, end)
+    core_conformation.update_cutpoint_virtual_atoms_if_connected(
+        pose.conformation(), begin, True)
+    core_conformation.update_cutpoint_virtual_atoms_if_connected(
+        pose.conformation(), end, True)
+    return gap
+
+
 def run_one_pyrosetta(a, design, pdb, macro, targ):
     """Run the protocol in-process and read filter/metric values off the pose."""
     import pyrosetta                                           # noqa: PLC0415
@@ -207,9 +251,13 @@ def run_one_pyrosetta(a, design, pdb, macro, targ):
     objs = pyrosetta_protocol(a, macro, targ)
     t0 = time.time()
     pose = pyrosetta.pose_from_pdb(str(pdb))
+    gap = None if a.no_cyclize else cyclize_macrocycle(a, pose, macro)
     objs.get_mover("ParsedProtocol").apply(pose)
     dt = time.time() - t0
-    scores = dict(pose.scores)
+    try:                                   # Pose.scores is deprecated in favour of cache
+        scores = dict(pose.cache)
+    except AttributeError:
+        scores = dict(pose.scores)
     out, missing = {}, []
     for src, dst in WANT.items():
         hit = scores.get(src)
@@ -220,9 +268,12 @@ def run_one_pyrosetta(a, design, pdb, macro, targ):
             missing.append(src)
             continue
         out[dst] = float(hit)
+    missing = [m for m in missing if m not in OPTIONAL]
     if missing:
         raise RuntimeError(f"missing score(s) {missing} after ParsedProtocol; "
                            f"pose carried {sorted(scores)}")
+    if gap is not None:
+        out["terminus_gap"] = gap
     work.mkdir(parents=True, exist_ok=True)
     cache.write_text(json.dumps(out))
     if not a.nooutput:
@@ -284,6 +335,13 @@ def main():
     ap.add_argument("--timeout", type=int, default=3600, help="seconds per design")
     ap.add_argument("--nooutput", action="store_true",
                     help="-out:nooutput: skip writing the minimized PDBs")
+    ap.add_argument("--no-cyclize", action="store_true",
+                    help="(pyrosetta engine) skip the explicit head-to-tail bond and let "
+                         "the XML's PeptideCyclizeMover handle it; some backbones then "
+                         "die on 'res2.is_bonded(res1)' during scoring")
+    ap.add_argument("--max-terminus-gap", type=float, default=2.5, metavar="A",
+                    help="(pyrosetta engine) refuse to cyclize a macrocycle whose N and C "
+                         "termini are further apart than this; a peptide bond is ~1.33 A")
     ap.add_argument("--macrocycle-chain", default=None,
                     help="override chain detection (default: the shorter chain)")
     ap.add_argument("--target-chain", default=None)
@@ -342,7 +400,7 @@ def main():
                        macro_len=str(ml), target_len=str(tl))
             runner = run_one_pyrosetta if a.engine == "pyrosetta" else run_one
             metrics, dt = runner(a, design, pdb, macro, targ)
-            row.update({k: f"{v:.4f}" for k, v in metrics.items()})
+            row.update({k: f"{v:.4f}" for k, v in metrics.items() if k in COLS})
             row["seconds"] = f"{dt:.1f}"
             n_ok += 1
         except subprocess.TimeoutExpired:

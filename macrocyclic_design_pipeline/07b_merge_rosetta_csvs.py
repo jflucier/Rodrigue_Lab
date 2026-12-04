@@ -149,6 +149,9 @@ def main():
     describe("ddG", [v for v in (fnum(r["ddg"]) for r in ok) if v is not None], "kcal/mol")
     describe("SAP", [v for v in (fnum(r["sap"]) for r in ok) if v is not None], "(macrocycle)")
     describe("CMS", [v for v in (fnum(r["cms"]) for r in ok) if v is not None], "A^2")
+    gaps = [v for v in (fnum(r.get("terminus_gap")) for r in ok) if v is not None]
+    if gaps:
+        describe("gap", gaps, "A (macrocycle N-to-C; a peptide bond is ~1.33)")
     secs = [v for v in (fnum(r.get("seconds")) for r in ok) if v]
     if secs:
         print(f"  time   median {statistics.median(secs):.0f}s/design, "
