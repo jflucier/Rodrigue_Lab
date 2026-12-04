@@ -2,9 +2,34 @@
 interface_metrics.xml
 
 Adapted from Supplementary Methods (section 2.4) of Rettie, Juergens,
-Adebomi et al., Nat Chem Biol 2025. Computes ddG, SAP, and contact
-molecular surface area (CMS) for a macrocycle(chain A)-target(chain B)
-complex, after cyclization. Used to filter AfCycDesign-passing designs.
+Adebomi et al., Nat Chem Biol 2025: ddG, SAP and contact molecular surface
+area (CMS) for a designed macrocycle-target complex, after cyclization.
+
+CHAIN CONVENTION (read this before editing). The two chains are supplied at
+run time as script_vars, NOT hard-coded, because this pipeline's two sources
+of complexes disagree about which chain is which:
+
+  step-03 relaxed design models   macrocycle = A, target = B
+                                  (02b_normalize_chains.py puts the SHORTER
+                                  chain on A)
+  AfCycDesign predictions         target = A, macrocycle = B
+                                  (run with target_chain='A',
+                                  binder_chain='B', as in Methods 2.3 -- the
+                                  paper's convention, and the one its XML
+                                  listing assumes)
+
+07_rosetta_metrics.py works out which chain is the macrocycle per structure
+(the shorter one) and passes:
+
+    -parser:script_vars macro_chain=<letter> target_chain=<letter>
+
+Get this backwards and the numbers are silently wrong rather than failing:
+SAP would be computed over the target protein and come back in the hundreds
+instead of near the paper's <35 cutoff, and CMS would have its target and
+binder roles swapped. Relative to the paper's listing, macro_chain is its
+chainB and target_chain its chainA.
+
+The beta_nov16 score function needs -beta_nov16 on the command line.
 -->
 <ROSETTASCRIPTS>
     <SCOREFXNS>
@@ -17,12 +42,12 @@ complex, after cyclization. Used to filter AfCycDesign-passing designs.
         <ScoreFunction name="sfxn" weights="beta_nov16" />
     </SCOREFXNS>
     <RESIDUE_SELECTORS>
-        <Chain name="chainA" chains="1"/>
-        <Chain name="chainB" chains="2"/>
-        <Neighborhood name="interface_chA" selector="chainB" distance="14.0" />
-        <Neighborhood name="interface_chB" selector="chainA" distance="14.0" />
-        <And name="AB_interface" selectors="interface_chA,interface_chB" />
-        <Not name="Not_interface" selector="AB_interface" />
+        <Chain name="macrocycle" chains="%%macro_chain%%"/>
+        <Chain name="target" chains="%%target_chain%%"/>
+        <Neighborhood name="near_macrocycle" selector="macrocycle" distance="14.0" />
+        <Neighborhood name="near_target" selector="target" distance="14.0" />
+        <And name="interface" selectors="near_macrocycle,near_target" />
+        <Not name="not_interface" selector="interface" />
     </RESIDUE_SELECTORS>
     <TASKOPERATIONS>
         <ProteinInterfaceDesign name="pack_long"
@@ -30,12 +55,12 @@ complex, after cyclization. Used to filter AfCycDesign-passing designs.
             design_chain2="0"
             jump="1"
             interface_distance_cutoff="15"/>
-        <OperateOnResidueSubset name="restrict_to_interface" selector="Not_interface">
+        <OperateOnResidueSubset name="restrict_to_interface" selector="not_interface">
             <PreventRepackingRLT/>
         </OperateOnResidueSubset>
     </TASKOPERATIONS>
     <MOVERS>
-        <PeptideCyclizeMover name="pcm" residue_selector="chainA"/>
+        <PeptideCyclizeMover name="pcm" residue_selector="macrocycle"/>
         <TaskAwareMinMover name="minimize_interface"
             scorefxn="sfxn_cart"
             tolerance="0.01"
@@ -60,12 +85,12 @@ complex, after cyclization. Used to filter AfCycDesign-passing designs.
             extreme_value_removal="1" />
         <ContactMolecularSurface name="contact_molecular_surface"
             distance_weight="0.5"
-            target_selector="chainA"
-            binder_selector="chainB"
+            target_selector="target"
+            binder_selector="macrocycle"
             confidence="0" />
     </FILTERS>
     <SIMPLE_METRICS>
-        <SapScoreMetric name="sap_score" score_selector="chainB" />
+        <SapScoreMetric name="sap_score" score_selector="macrocycle" />
     </SIMPLE_METRICS>
     <PROTOCOLS>
         <Add mover="pcm" />

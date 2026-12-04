@@ -12,6 +12,14 @@ Writes in <out-dir>:
                                multiplicity and the other design names recorded)
   final_unique_sequences.fasta
 
+RETIRED (2026-12-03): a paired positive control on 100 step-05 consensus designs showed
+Chai-1 (chai-lab 27e6055) recovers a known-good pose in only 4/100 cases (median 9.2 A),
+and head-to-tail cyclization did not help (McNemar p = 1, Wilcoxon p = 0.60). ipTM tracks
+gross placement but not binding mode: the most confident quartile (ipTM 0.83-0.90) still
+recovered only 2/25 at median 5.2 A, so no confidence threshold salvages it. Rescued hits
+are therefore NO LONGER merged into final_consensus_hits.csv. They are still written to
+rescued_hits.csv for the record; --include-rescues puts them back in the final file.
+
 The same sequence can be reached from several backbones or MPNN rounds. That is signal
 worth keeping -- an independently rediscovered macrocycle is a better bet than a
 singleton -- but you only want to order it once, so the unique-sequence file keeps the
@@ -81,6 +89,11 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--cboltz-out", required=True)
     ap.add_argument("--expected-tasks", type=int, default=None)
+    ap.add_argument("--include-rescues", action="store_true",
+                    help="merge Chai-rescued designs into final_consensus_hits.csv. OFF by "
+                         "default: the Chai tiebreak failed its positive control (4/100 pose "
+                         "recovery), so its verdicts are not trustworthy. See the module "
+                         "docstring and 06c_compare_chai_arms.py.")
     ap.add_argument("--no-dedup", action="store_true",
                     help="skip final_unique_sequences.csv/.fasta")
     ap.add_argument("--dedup-rank", choices=("ipae", "rmsd"), default="ipae",
@@ -184,7 +197,7 @@ def main():
             row[dst] = af.get(src, "")
         final.append(row)
     n_cons = len(final)
-    for r in rescued:
+    for r in (rescued if a.include_rescues else []):
         row = {c: "" for c in final_cols}
         row.update(design=r["design"], round=r["round"], sequence=r["sequence"],
                    validation=r["validation"])
@@ -235,7 +248,15 @@ def main():
     print(f"candidates scored {len(rows)} | errors {len(rows) - len(ok)}")
     for k in ("chai_agrees_afcyc", "chai_agrees_boltz", "chai_agrees_both", "no_consensus"):
         print(f"  {k:20s} {c.get(k, 0)}")
-    print(f"step-05 consensus {n_cons} + rescued {len(rescued)} = {len(final)} final hits")
+    if a.include_rescues:
+        print(f"step-05 consensus {n_cons} + rescued {len(rescued)} = {len(final)} final hits")
+        print("[WARN] --include-rescues: the Chai tiebreak failed its positive control "
+              "(4/100 pose recovery); these rescues are not validated evidence.")
+    else:
+        print(f"step-05 consensus {n_cons} = {len(final)} final hits "
+              f"({len(rescued)} Chai rescue(s) EXCLUDED -> rescued_hits.csv)")
+        print("      Chai-1 failed its positive control, so rescues stay out of the final "
+              "list; pass --include-rescues to override.")
     if a.afcyc_csv:
         matched = sum(1 for r in final if r["ipae_afcyc"] != "")
         print(f"  step-04 join     {matched}/{len(final)} design(s) matched "

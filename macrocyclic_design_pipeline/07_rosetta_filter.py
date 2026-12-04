@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-05_rosetta_filter.py
+07_rosetta_filter.py
 
 Runs rosetta/interface_metrics.xml (ddG, SAP, contact molecular surface
 area) on every AfCycDesign-passing complex and applies target-specific
@@ -16,7 +16,7 @@ Runs via an Apptainer container (built per rosetta_pyrosetta_build.def),
 e.g. .../containers/final_rosetta_pyrosetta.sif.
 
 Usage:
-    python 05_rosetta_filter.py \
+    python 07_rosetta_filter.py \
         --designs-dir afcyc_passing/ \
         --out-csv rosetta_scores.csv \
         --rosetta-sif /home/jflucier/programs/Rodrigue_Lab/macrocyclic_design_pipeline/containers/final_rosetta_pyrosetta.sif \

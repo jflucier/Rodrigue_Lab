@@ -5,6 +5,17 @@
 Chai-1 tiebreaker for designs where AfCycDesign and CyclicBoltz1 disagree on the
 binding pose (tiebreak_candidates.csv from 05b).
 
+*** RETIRED AS A TIEBREAKER (2026-12-03) -- VALIDATED NEGATIVE RESULT ***
+A paired positive control over 100 step-05 consensus designs (Mcl1, chai-lab 27e6055):
+    pose recovery < 2 A    linear 4/100   cyclic 3/100   (McNemar p = 1)
+    median RMSD            linear 9.20 A  cyclic 8.97 A  (Wilcoxon p = 0.60)
+    best ipTM quartile     2/25 recovered, median 5.23 A  (ipTM 0.83-0.90)
+    target RMSD            median 1.44 A  -> the measurement itself is sound
+Chai-1 distinguishes bound from unbound but not one binding mode from another, which is
+exactly the capability a tiebreaker needs. 06b no longer merges rescues into the final
+hit list. Keep this script for control runs and for re-testing future chai-lab releases;
+do not use its verdicts to add designs. Reproduce with 06c_compare_chai_arms.py.
+
 Workflow:
   1. python 06_generate_chai_tiebreak_pipeline.py --cboltz-out <05 out> --out-dir <06 out> \
          --chai-sif ... [--max-candidates 10 for a smoke test] [--submit]
@@ -360,6 +371,12 @@ def main():
     sub.chmod(0o755)
 
     print("=" * 70)
+    if not a.control_from:
+        print("*** Chai-1 FAILED its positive control as a tiebreaker (4/100 pose recovery; "
+              "see the module docstring). ***")
+        print("    06b excludes these rescues from the final hit list unless given "
+              "--include-rescues. Re-validate with --control-from before trusting a run.")
+        print("-" * 70)
     if a.control_from:
         print(f"MODE                : POSITIVE CONTROL from {src.name} "
               f"(seed {a.seed}; the same seed and --control-n give the same designs)")
