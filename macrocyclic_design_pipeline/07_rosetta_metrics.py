@@ -36,6 +36,7 @@ comparing numbers across engines, check a handful of designs both ways first.
 import argparse
 import csv
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -199,6 +200,20 @@ def pyrosetta_protocol(a, macro, targ):
         if ph not in xml:
             raise RuntimeError(f"{ph} not found in {a.xml}; the XML must use script_vars")
         xml = xml.replace(ph, val)
+    if not a.no_cyclize:
+        # The worker declares the head-to-tail bond itself (cyclize_macrocycle),
+        # so the XML's PeptideCyclizeMover must not also try. Running both leaves
+        # the junction in a state that trips "Assertion `res2.is_bonded(res1)`
+        # failed" in CountPairFactory during scoring, on some geometries but not
+        # others. fast_relax_cyclize.xml avoids this by commenting pcm out for
+        # exactly the same reason -- 03b_fastrelax_worker.py declares the bond in
+        # Python too. With --no-cyclize the mover is left in place and does the
+        # work instead.
+        before = xml
+        xml = re.sub(r"[ \t]*<Add\s+mover=\"pcm\"\s*/>\s*\n", "", xml)
+        if xml != before and not _PYROSETTA:
+            print("[*] dropped the XML's PeptideCyclizeMover: the bond is declared "
+                  "in Python (use --no-cyclize to invert this)", flush=True)
     objs = XmlObjects.create_from_string(xml)
     _PYROSETTA[key] = objs
     return objs
