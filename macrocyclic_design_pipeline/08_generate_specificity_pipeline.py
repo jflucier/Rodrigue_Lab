@@ -134,8 +134,10 @@ def main():
                          "inflate the score. 'max' is the old behaviour.")
     ap.add_argument("--max-evalue", type=float, default=None,
                     help="drop hits above this Foldseek e-value before scoring. "
-                         "1e-3 is a sane floor; without it a verdict can rest on "
-                         "an alignment Foldseek itself does not believe.")
+                         "ONLY meaningful with --alignment-type 2/3; under "
+                         "TM-align (the default) the e-value column carries no "
+                         "signal -- a verified self-match scored 6.3E-01 -- so "
+                         "leave this unset and decide on --tm-cutoff.")
     ap.add_argument("--exclude", nargs="*", default=[])
     ap.add_argument("--db-dir", default=None)
     ap.add_argument("--alignment-type", type=int, default=1)
@@ -262,6 +264,24 @@ def main():
     print(f"Workers per job     : {a.workers}"
           + (f"  ({threads_per_worker} threads each, {total_shards} shards total)"
              if a.workers > 1 else ""))
+    # Each foldseek process holds its own copy of the DB index, so memory
+    # scales with --workers, not with --cpus. An under-provisioned job dies by
+    # OOM mid-search ("Killed / Kmer matching step died"), which is an
+    # expensive way to find out.
+    try:
+        mem_gb = float(str(a.mem).rstrip("Gg"))
+    except ValueError:
+        mem_gb = None
+    if mem_gb is not None:
+        per_worker = mem_gb / a.workers
+        need = max(4.0, n_prot / 1500.0)      # ~16G for a 23.6k-structure proteome
+        print(f"Memory              : {mem_gb:.0f}G total, {per_worker:.1f}G per "
+              f"worker (want >= {need:.0f}G for {n_prot} structures)")
+        if per_worker < need:
+            print(f"[WARN] {per_worker:.1f}G per worker is likely too little. Each "
+                  f"worker builds its own index of all {n_prot} structures; too "
+                  f"little memory shows up as 'Killed' / 'Kmer matching step died'. "
+                  f"Raise --mem to {need * a.workers:.0f}G or drop --workers.")
     if a.workers > 1 and threads_per_worker * a.workers < a.cpus:
         print(f"[WARN] {a.cpus} cpus / {a.workers} workers leaves "
               f"{a.cpus - threads_per_worker * a.workers} core(s) unused.")
@@ -270,9 +290,11 @@ def main():
     print(f"Decision            : {a.tm_metric}-normalised TM > {a.tm_cutoff} = too similar"
           + (f", hits with e-value > {a.max_evalue} ignored" if a.max_evalue is not None
              else ""))
-    if a.max_evalue is None:
-        print("[WARN] no --max-evalue: a design can be rejected on a hit Foldseek")
-        print("       scores as insignificant. --max-evalue 1e-3 is the usual floor.")
+    if a.max_evalue is not None and a.alignment_type == 1:
+        print("[WARN] --max-evalue under --alignment-type 1: Foldseek's e-value "
+              "column is not a homology e-value there. A verified Mcl1 self-match "
+              "(query-TM 0.944) scored 6.3E-01, so this threshold can delete true "
+              "hits. Decide on --tm-cutoff alone.")
     if not a.exclude:
         print("[WARN] no --exclude: if the target is in this proteome, its own entry is")
         print("       the top hit for every design and nothing will pass.")
