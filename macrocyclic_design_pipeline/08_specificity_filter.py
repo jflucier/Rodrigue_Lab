@@ -136,6 +136,19 @@ def build_query(pdb: Path, mode, cutoff, out: Path, macro=None, targ=None):
     return len({r for _c, r in keep})
 
 
+PDB_RE = r"\.(pdb|ent)(\.gz)?$"
+
+
+def db_entry_count(db: Path):
+    """Entries in a Foldseek DB, from its .index; None if unreadable."""
+    idx = Path(str(db) + ".index")
+    try:
+        with open(idx) as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return None
+
+
 LOCK_POLL = 10          # seconds between checks while another process builds
 LOCK_STALE = 7200       # a lock older than this is assumed to be from a dead job
 
@@ -206,10 +219,14 @@ def main():
                          "cannot score high. 'target' normalises by the hit, 'max' takes "
                          "the largest of the three -- both inflate scores badly when the "
                          "two chains differ in length. All three are recorded regardless.")
-    ap.add_argument("--max-evalue", type=float, default=None, metavar="E",
-                    help="ignore hits weaker than this Foldseek e-value. A high TM with a "
-                         "poor e-value usually means a short or partial alignment rather "
-                         "than a real fold match.")
+    ap.add_argument("--max-evalue", type=float, default=None,
+                    help="drop hits above this Foldseek e-value before scoring. "
+                         "ONLY meaningful with --alignment-type 2/3. Under "
+                         "--alignment-type 1 (TM-align) the e-value column is not "
+                         "a homology e-value: a verified self-match (Mcl1 vs its "
+                         "own AlphaFold model, query-TM 0.944) came back at 6.3E-01, "
+                         "so any sane threshold would discard it. Leave this unset "
+                         "for TM-align and decide on TM alone.")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
                     help="hit names containing any of these are ignored: the intended "
                          "target, and homologs you accept binding to")
@@ -318,6 +335,13 @@ def main():
               "--contact-cutoff 8 for a larger motif, or --query target for a "
               "coarse but reliable answer.")
 
+    if a.max_evalue is not None and a.alignment_type == 1:
+        print("[WARN] --max-evalue is being applied under --alignment-type 1, where "
+              "Foldseek's e-value column is not a homology e-value. A verified "
+              "self-match scores ~6E-01 in this mode, so this threshold can delete "
+              "true hits. Decide on --tm-cutoff instead, or use --alignment-type 2.",
+              flush=True)
+
     # The DB describes the proteome, not this run, so it is cached beside the
     # proteome and shared by every target searched against it.
     if a.db_dir:
@@ -373,23 +397,23 @@ def main():
                           f"rebuilding")
                 print(f"[*] building Foldseek DB from {prot} -> {db_dir} ...",
                       flush=True)
-                # Name the structure files explicitly rather than handing Foldseek
-                # the directory: the DB now lives in a subdirectory of the
-                # proteome, and a directory scan could otherwise try to read the
-                # DB's own files back in as structures. Falls back to the
-                # directory form only if the argument list would be too long for
-                # exec().
-                argv_bytes = sum(len(str(f)) + 1 for f in struct_files)
-                if struct_files and argv_bytes < 1_000_000:
-                    cmd_db = [fs, "createdb", *map(str, struct_files), str(db)]
-                else:
-                    print(f"[WARN] {len(struct_files)} paths "
-                          f"({argv_bytes // 1024} KiB) is too long to pass "
-                          f"explicitly; handing Foldseek the directory instead. "
-                          f"If it tries to read {db_dir.name}/ as structures, move "
-                          f"the DB out with --db-dir.")
-                    cmd_db = [fs, "createdb", str(prot), str(db)]
+                # Hand Foldseek the directory with a filename filter rather
+                # than an explicit file list. Listing 20k+ paths overflows
+                # argv, and the old fallback -- the bare directory -- pulled in
+                # the .cif.gz twin of every entry and the DB's own
+                # subdirectory. The regex keeps structures only, at any
+                # proteome size.
+                cmd_db = [fs, "createdb", str(prot), str(db),
+                          "--file-include", PDB_RE, "--threads", str(a.threads)]
                 subprocess.run(cmd_db, check=True)
+                n_in_db = db_entry_count(db)
+                if n_in_db is not None:
+                    print(f"[*] DB holds {n_in_db} structures (directory has "
+                          f"{n_prot})")
+                    if n_in_db < n_prot:
+                        print(f"[WARN] {n_prot - n_in_db} structure(s) did not make "
+                              f"it into the DB. Searching an incomplete proteome "
+                              f"understates off-target risk.")
                 meta_path.write_text(json.dumps(meta, indent=2) + "\n")
 
             # Foldseek will not touch the GPU for a plain createdb database; it
@@ -474,13 +498,15 @@ def main():
     if tms:
         print(f"best off-target TM: min {tms[0]:.3f}  median "
               f"{tms[len(tms)//2]:.3f}  max {tms[-1]:.3f}")
-    flagged = [r for r in scored if r["passed"] == "False" and r["best_evalue"]]
-    weak = [r for r in flagged if float(r["best_evalue"]) > 1e-3]
-    if weak:
-        print(f"[WARN] {len(weak)}/{len(flagged)} rejection(s) rest on a hit with "
-              f"e-value > 1e-3, i.e. a statistically weak match. Check best_alnlen "
-              f"against query_res: a short alignment inflates TM, especially with "
-              f"--tm-metric target or max. Consider --max-evalue 1e-3.")
+    flagged = [r for r in scored if r["passed"] == "False" and r["best_alnlen"]]
+    short = [r for r in flagged
+             if r["query_res"] and int(r["best_alnlen"]) < 0.6 * int(r["query_res"])]
+    if short:
+        print(f"[WARN] {len(short)}/{len(flagged)} rejection(s) rest on an alignment "
+              f"covering under 60% of the query. A partial alignment can still score "
+              f"a high TM; compare best_alnlen with query_res before believing them. "
+              f"(Judge these on coverage, not on best_evalue -- under "
+              f"--alignment-type 1 that column is not a homology e-value.)")
     if a.exclude:
         print(f"excluded hit names containing: {a.exclude}")
     else:
