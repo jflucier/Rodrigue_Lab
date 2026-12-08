@@ -96,7 +96,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out_dir")
-    ap.add_argument("--expected-tasks", type=int, default=None)
+    ap.add_argument("--expected-tasks", type=int, default=None,
+                    help="default: derived from the run's params.json "
+                         "(ceil(n_designs / chunk_size)), so an unfinished run is "
+                         "reported rather than silently merged")
     ap.add_argument("--hits-csv", default=None,
                     help="a table 06b already joined (final_consensus_hits.csv). With "
                          "step 06 retired, use --afcyc-csv and --cboltz-csv instead.")
@@ -126,11 +129,40 @@ def main():
         rows += read(f)
     if not rows:
         raise SystemExit(f"no logs/rosetta_task*.csv under {out}")
+    # Derive the expected task count from the run itself. Trusting a
+    # hand-passed --expected-tasks means a wrong number silently merges a
+    # partial run, and cutoffs then get chosen from whatever finished first.
+    params, n_designs = {}, None
+    pj = out / "params.json"
+    if pj.is_file():
+        try:
+            params = json.loads(pj.read_text())
+            n_designs = params.get("n_designs")
+            chunk = params.get("chunk_size")
+            if n_designs and chunk:
+                derived = math.ceil(n_designs / chunk)
+                if a.expected_tasks is None:
+                    a.expected_tasks = derived
+                    print(f"[*] expecting {derived} task(s) "
+                          f"({n_designs} designs / chunk {chunk}, from params.json)")
+                elif a.expected_tasks != derived:
+                    print(f"[WARN] --expected-tasks {a.expected_tasks} but params.json "
+                          f"implies {derived} ({n_designs} designs / chunk {chunk}). "
+                          f"Using {derived}.")
+                    a.expected_tasks = derived
+        except (ValueError, OSError) as e:
+            print(f"[WARN] could not read {pj}: {e}")
+
     if a.expected_tasks:
         miss = sorted(set(range(1, a.expected_tasks + 1)) - seen)
         if miss:
-            print(f"[WARN] {len(miss)} task CSV(s) missing: {miss[:20]}"
+            print(f"[WARN] {len(miss)} task CSV(s) MISSING: {miss[:20]}"
                   f"{' ...' if len(miss) > 20 else ''}")
+            print("       This run is INCOMPLETE. Wait for the array to finish before "
+                  "choosing cutoffs from these distributions.")
+    if n_designs and len(rows) < n_designs:
+        print(f"[WARN] {len(rows)}/{n_designs} design(s) present "
+              f"({n_designs - len(rows)} not yet scored)")
 
     hits = {}
     if a.hits_csv:
