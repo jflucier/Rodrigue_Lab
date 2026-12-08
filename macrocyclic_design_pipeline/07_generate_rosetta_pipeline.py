@@ -174,7 +174,7 @@ def main():
     ap.add_argument("--max-concurrent", type=int, default=30)
     ap.add_argument("--workers", type=int, default=16,
                     help="concurrent single-threaded Rosetta processes per task")
-    ap.add_argument("--time", default="12:00:00")
+    ap.add_argument("--time", default="01:00:00")
     ap.add_argument("--mem", default=None, help="default 2G x workers")
     ap.add_argument("--cpus", type=int, default=None, help="default 1 x workers")
     ap.add_argument("--submit", action="store_true")
