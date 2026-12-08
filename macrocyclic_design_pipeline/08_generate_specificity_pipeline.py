@@ -5,12 +5,25 @@
 Writes the SLURM job for 08_specificity_filter.py. Foldseek wants a GPU, so
 this must not be run on the login node.
 
-ONE JOB, NOT AN ARRAY, BY DEFAULT. Foldseek parallelises across queries inside
-a single process and searches them all against one database in one pass, so
-splitting the designs into array tasks mostly duplicates database loading for
-no gain. --n-shards > 1 writes an array instead, for when walltime or a
-preemptible queue forces a split; 08b_merge_specificity_csvs.py then stitches
-the per-shard CSVs back together.
+ONE CPU JOB BY DEFAULT, and that is almost always the right shape.
+
+Measured on the Mcl1 control (5,606 designs vs the 4,370-structure E. coli
+proteome): an 8-task array on 32 cores each ran 61 s wall at 4.5% CPU
+efficiency -- about 1.4 cores busy. Foldseek is not the bottleneck; the serial
+Python that extracts each design's epitope from its PDB is. So:
+
+  * Big core counts do nothing. 8 is plenty.
+  * The GPU does even less: it accelerates the prefilter, while --alignment-type
+    1 keeps TM-align on the CPU, and the whole search is seconds either way.
+    --gpus > 0 still works (it builds and reuses a padded DB) and may pay off
+    against a much larger proteome.
+  * To go faster, parallelise the extraction, not the search: --workers N forks
+    N processes inside the ONE job. --workers 8 --cpus 8 turns ~8 minutes of
+    serial work into about one, without queueing eight separate jobs.
+
+--n-shards > 1 writes a SLURM array instead, for when walltime or a preemptible
+queue forces a split across nodes; 08b_merge_specificity_csvs.py stitches the
+per-shard CSVs back together. Total shards = --n-shards x --workers.
 
 Run the cheap check first:
     --query target     one query, the whole target chain. If the target has
@@ -138,14 +151,15 @@ def main():
                          "mostly just divides them.")
     ap.add_argument("--queue", default="gh-bio,gh-preempt-low")
     ap.add_argument("--bind-path", default="/net/nfs-bio")
-    ap.add_argument("--cpus", type=int, default=16)
-    ap.add_argument("--gpus", type=int, default=1,
-                    help="0 writes a plain CPU job: no --gres, no --nv, no --gpu. "
+    ap.add_argument("--cpus", type=int, default=8)
+    ap.add_argument("--gpus", type=int, default=0,
+                    help="0 (the default) writes a plain CPU job: no --gres, no --nv, "
+                         "no --gpu. "
                          "Foldseek only uses the GPU for the prefilter; with "
                          "--alignment-type 1 the TM-align step is CPU-bound either "
                          "way, so 0 is a reasonable default on a busy GPU queue.")
-    ap.add_argument("--mem", default="64G")
-    ap.add_argument("--time", default="04:00:00")
+    ap.add_argument("--mem", default="16G")
+    ap.add_argument("--time", default="01:00:00")
     ap.add_argument("--max-concurrent", type=int, default=8)
     ap.add_argument("--no-sif-check", action="store_true")
     ap.add_argument("--submit", action="store_true")
