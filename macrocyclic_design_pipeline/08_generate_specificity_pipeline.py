@@ -57,9 +57,10 @@ apptainer exec --nv -B "__BIND_PATH__,__SCRIPT_DIR__" "__SIF__" \
     --query "__QUERY__" \
     --contact-cutoff __CONTACT__ \
     --tm-cutoff __TM__ \
+    --tm-metric __TMMETRIC__ \
     --threads __CPUS__ \
     --alignment-type __ALNTYPE__ \
-    __DESIGNS_ARG__ __EXCLUDE_ARG__ __DB_ARG__ __FS_ARGS__ ${SHARD_ARGS}
+    __EVALUE_ARG__ __DESIGNS_ARG__ __EXCLUDE_ARG__ __DB_ARG__ __FS_ARGS__ ${SHARD_ARGS}
 """
 
 SUBMIT = r"""#!/bin/bash
@@ -86,6 +87,16 @@ def main():
     ap.add_argument("--query", choices=("epitope", "macrocycle", "target"), default="epitope")
     ap.add_argument("--contact-cutoff", type=float, default=5.0)
     ap.add_argument("--tm-cutoff", type=float, default=0.5)
+    ap.add_argument("--tm-metric", choices=("query", "target", "aln", "max"),
+                    default="query",
+                    help="which TM-score the pass/fail decision uses. 'query' "
+                         "(default) normalises by the query length, so a short "
+                         "proteome entry matching a fragment of the query cannot "
+                         "inflate the score. 'max' is the old behaviour.")
+    ap.add_argument("--max-evalue", type=float, default=None,
+                    help="drop hits above this Foldseek e-value before scoring. "
+                         "1e-3 is a sane floor; without it a verdict can rest on "
+                         "an alignment Foldseek itself does not believe.")
     ap.add_argument("--exclude", nargs="*", default=[])
     ap.add_argument("--db-dir", default=None)
     ap.add_argument("--alignment-type", type=int, default=1)
@@ -146,6 +157,8 @@ def main():
         "TIME": a.time, "BIND_PATH": a.bind_path, "SCRIPT_DIR": SCRIPT_DIR, "SIF": sif,
         "HITS_TSV": Path(a.hits_tsv).resolve(), "PROTEOME": prot, "QUERY": a.query,
         "CONTACT": a.contact_cutoff, "TM": a.tm_cutoff, "ALNTYPE": a.alignment_type,
+        "TMMETRIC": a.tm_metric,
+        "EVALUE_ARG": f"--max-evalue {a.max_evalue}" if a.max_evalue is not None else "",
         "ARRAY_SUFFIX": "%a" if arrayed else "0",
         "SHARD_ARGS": ('SHARD_ARGS="--shard ${SLURM_ARRAY_TASK_ID} '
                        f'--n-shards {a.n_shards}"' if arrayed else 'SHARD_ARGS=""'),
@@ -169,6 +182,7 @@ def main():
         {"hits_tsv": str(Path(a.hits_tsv).resolve()), "proteome_dir": str(prot),
          "n_proteome": n_prot, "designs_csv": a.designs_csv, "query": a.query,
          "contact_cutoff": a.contact_cutoff, "tm_cutoff": a.tm_cutoff,
+         "tm_metric": a.tm_metric, "max_evalue": a.max_evalue,
          "exclude": a.exclude, "alignment_type": a.alignment_type,
          "foldseek_args": a.foldseek_args, "n_shards": a.n_shards,
          "cpus": a.cpus, "gpus": a.gpus, "sif": sif}, indent=2) + "\n")
@@ -179,6 +193,12 @@ def main():
           + ("  (one shared query for the whole set)" if a.query == "target" else ""))
     print(f"Jobs                : {'array of ' + str(a.n_shards) + ' shards' if arrayed else 'ONE job'}"
           f"  ({a.cpus} cpus, {a.gpus} gpu, {a.mem}, {a.time})")
+    print(f"Decision            : {a.tm_metric}-normalised TM > {a.tm_cutoff} = too similar"
+          + (f", hits with e-value > {a.max_evalue} ignored" if a.max_evalue is not None
+             else ""))
+    if a.max_evalue is None:
+        print("[WARN] no --max-evalue: a design can be rejected on a hit Foldseek")
+        print("       scores as insignificant. --max-evalue 1e-3 is the usual floor.")
     if not a.exclude:
         print("[WARN] no --exclude: if the target is in this proteome, its own entry is")
         print("       the top hit for every design and nothing will pass.")
