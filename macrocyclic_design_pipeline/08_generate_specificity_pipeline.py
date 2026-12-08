@@ -37,30 +37,56 @@ TEMPLATE = r"""#!/bin/bash
 #SBATCH --cpus-per-task=__CPUS__
 #SBATCH --mem=__MEM__
 #SBATCH --time=__TIME__
-#SBATCH --gres=gpu:__GPUS__
+__GRES_LINE__
 #SBATCH --requeue
 
 set -uo pipefail
 OUT="__OUT__"
 mkdir -p "${OUT}/logs"
 echo "=== specificity ${SLURM_ARRAY_TASK_ID:-single} on $(hostname) ==="
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || \
-    echo "[WARN] no GPU visible; Foldseek will fall back to CPU"
+__NVIDIA_SMI__
 
-__SHARD_ARGS__
+run_one () {            # every extra argument is passed through to the worker
+    apptainer exec __NV_FLAG__ -B "__BIND_PATH__,__SCRIPT_DIR__" "__SIF__" \
+        python3 "__SCRIPT_DIR__/08_specificity_filter.py" \
+        --hits-tsv "__HITS_TSV__" \
+        --proteome-dir "__PROTEOME__" \
+        --out-dir "${OUT}" \
+        --query "__QUERY__" \
+        --contact-cutoff __CONTACT__ \
+        --tm-cutoff __TM__ \
+        --tm-metric __TMMETRIC__ \
+        --alignment-type __ALNTYPE__ \
+        __GPU_ARG__ __EVALUE_ARG__ __DESIGNS_ARG__ __EXCLUDE_ARG__ __DB_ARG__ __FS_ARGS__ "$@"
+}
 
-apptainer exec --nv -B "__BIND_PATH__,__SCRIPT_DIR__" "__SIF__" \
-    python3 "__SCRIPT_DIR__/08_specificity_filter.py" \
-    --hits-tsv "__HITS_TSV__" \
-    --proteome-dir "__PROTEOME__" \
-    --out-dir "${OUT}" \
-    --query "__QUERY__" \
-    --contact-cutoff __CONTACT__ \
-    --tm-cutoff __TM__ \
-    --tm-metric __TMMETRIC__ \
-    --threads __CPUS__ \
-    --alignment-type __ALNTYPE__ \
-    __EVALUE_ARG__ __DESIGNS_ARG__ __EXCLUDE_ARG__ __DB_ARG__ __FS_ARGS__ ${SHARD_ARGS}
+NWORKERS=__NWORKERS__
+TOTAL_SHARDS=__TOTAL_SHARDS__
+THREADS_PER_WORKER=__THREADS_PER_WORKER__
+TASK=${SLURM_ARRAY_TASK_ID:-1}
+
+if [ "${TOTAL_SHARDS}" -eq 1 ]; then
+    run_one --threads __CPUS__
+    rc=$?
+else
+    # No DB pre-step is needed: the worker takes a lock file in the DB
+    # directory, so whichever process gets there first builds it and the rest
+    # wait. That covers workers forked here AND separate array tasks starting
+    # against a cold cache.
+    pids=""
+    for w in $(seq 1 ${NWORKERS}); do
+        SHARD=$(( (TASK - 1) * NWORKERS + w ))
+        echo "[*] worker ${w}/${NWORKERS} -> shard ${SHARD}/${TOTAL_SHARDS}, ${THREADS_PER_WORKER} threads"
+        run_one --threads ${THREADS_PER_WORKER} \
+                --shard ${SHARD} --n-shards ${TOTAL_SHARDS} &
+        pids="${pids} $!"
+    done
+    rc=0
+    for p in ${pids}; do wait "${p}" || rc=1; done
+fi
+
+echo "=== specificity done, rc=${rc} ==="
+exit ${rc}
 """
 
 SUBMIT = r"""#!/bin/bash
@@ -103,10 +129,21 @@ def main():
     ap.add_argument("--foldseek-args", default="")
     ap.add_argument("--n-shards", type=int, default=1,
                     help="1 (default) = a single job. >1 writes a SLURM array.")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="concurrent foldseek processes inside each job, sharing "
+                         "the node's cores and the one GPU (~600 MiB of VRAM each). "
+                         "Total shards = --n-shards x --workers. Only worth raising "
+                         "if a single process leaves cores idle -- foldseek already "
+                         "threads across queries, so N processes on the same cores "
+                         "mostly just divides them.")
     ap.add_argument("--queue", default="gh-bio,gh-preempt-low")
     ap.add_argument("--bind-path", default="/net/nfs-bio")
     ap.add_argument("--cpus", type=int, default=16)
-    ap.add_argument("--gpus", type=int, default=1)
+    ap.add_argument("--gpus", type=int, default=1,
+                    help="0 writes a plain CPU job: no --gres, no --nv, no --gpu. "
+                         "Foldseek only uses the GPU for the prefilter; with "
+                         "--alignment-type 1 the TM-align step is CPU-bound either "
+                         "way, so 0 is a reasonable default on a busy GPU queue.")
     ap.add_argument("--mem", default="64G")
     ap.add_argument("--time", default="04:00:00")
     ap.add_argument("--max-concurrent", type=int, default=8)
@@ -147,12 +184,28 @@ def main():
             print(f"[*] foldseek: {probe.stdout.strip()} (in the image)")
 
     if a.query == "target":
-        if a.n_shards != 1:
-            print("[*] --query target is a single shared query; forcing --n-shards 1")
+        if a.n_shards != 1 or a.workers != 1:
+            print("[*] --query target is a single shared query; "
+                  "forcing --n-shards 1 --workers 1")
         a.n_shards = 1
+        a.workers = 1
 
+    if a.workers < 1:
+        sys.exit("--workers must be >= 1")
     arrayed = a.n_shards > 1
+    total_shards = a.n_shards * a.workers
+    threads_per_worker = max(1, a.cpus // a.workers)
+    use_gpu = a.gpus > 0
     m = {
+        "GRES_LINE": f"#SBATCH --gres=gpu:{a.gpus}" if use_gpu
+                     else "# (no GPU requested: --gpus 0)",
+        "NV_FLAG": "--nv" if use_gpu else "",
+        "NWORKERS": a.workers, "TOTAL_SHARDS": total_shards,
+        "THREADS_PER_WORKER": threads_per_worker,
+        "GPU_ARG": "--gpu" if use_gpu else "",
+        "NVIDIA_SMI": ('nvidia-smi --query-gpu=name,memory.total --format=csv,noheader '
+                       '2>/dev/null || echo "[WARN] no GPU visible; Foldseek will fall '
+                       'back to CPU"') if use_gpu else 'echo "CPU job (--gpus 0)"',
         "OUT": out, "QUEUE": a.queue, "CPUS": a.cpus, "GPUS": a.gpus, "MEM": a.mem,
         "TIME": a.time, "BIND_PATH": a.bind_path, "SCRIPT_DIR": SCRIPT_DIR, "SIF": sif,
         "HITS_TSV": Path(a.hits_tsv).resolve(), "PROTEOME": prot, "QUERY": a.query,
@@ -160,15 +213,12 @@ def main():
         "TMMETRIC": a.tm_metric,
         "EVALUE_ARG": f"--max-evalue {a.max_evalue}" if a.max_evalue is not None else "",
         "ARRAY_SUFFIX": "%a" if arrayed else "0",
-        "SHARD_ARGS": ('SHARD_ARGS="--shard ${SLURM_ARRAY_TASK_ID} '
-                       f'--n-shards {a.n_shards}"' if arrayed else 'SHARD_ARGS=""'),
         "DESIGNS_ARG": f'--designs-csv "{Path(a.designs_csv).resolve()}"' if a.designs_csv else "",
         "EXCLUDE_ARG": ("--exclude " + " ".join(f'"{x}"' for x in a.exclude)) if a.exclude else "",
         "DB_ARG": f'--db-dir "{Path(a.db_dir).resolve()}"' if a.db_dir else "",
         "FS_ARGS": f'--foldseek-args "{a.foldseek_args}"' if a.foldseek_args else "",
     }
-    m["SHARD_ARGS"] = m["SHARD_ARGS"]
-    body = fill(TEMPLATE, m).replace("__SHARD_ARGS__", m["SHARD_ARGS"])
+    body = fill(TEMPLATE, m)
     (out / "specificity_step.slurm").write_text(body)
 
     sub_body = (f'sbatch --array=${{1:-1-{a.n_shards}}}%{a.max_concurrent} '
@@ -185,14 +235,24 @@ def main():
          "tm_metric": a.tm_metric, "max_evalue": a.max_evalue,
          "exclude": a.exclude, "alignment_type": a.alignment_type,
          "foldseek_args": a.foldseek_args, "n_shards": a.n_shards,
-         "cpus": a.cpus, "gpus": a.gpus, "sif": sif}, indent=2) + "\n")
+         "workers": a.workers, "total_shards": total_shards,
+         "threads_per_worker": threads_per_worker,
+         "cpus": a.cpus, "gpus": a.gpus, "gpu": use_gpu, "sif": sif}, indent=2) + "\n")
 
     print("=" * 70)
     print(f"Proteome            : {prot}  ({n_prot} structures)")
     print(f"Query               : {a.query}"
           + ("  (one shared query for the whole set)" if a.query == "target" else ""))
-    print(f"Jobs                : {'array of ' + str(a.n_shards) + ' shards' if arrayed else 'ONE job'}"
+    print(f"Jobs                : {'array of ' + str(a.n_shards) + ' tasks' if arrayed else 'ONE job'}"
           f"  ({a.cpus} cpus, {a.gpus} gpu, {a.mem}, {a.time})")
+    print(f"Workers per job     : {a.workers}"
+          + (f"  ({threads_per_worker} threads each, {total_shards} shards total)"
+             if a.workers > 1 else ""))
+    if a.workers > 1 and threads_per_worker * a.workers < a.cpus:
+        print(f"[WARN] {a.cpus} cpus / {a.workers} workers leaves "
+              f"{a.cpus - threads_per_worker * a.workers} core(s) unused.")
+    print(f"Foldseek prefilter  : {'GPU (padded DB built/reused beside the DB)' if use_gpu else 'CPU'}"
+          + ("; TM-align stays on CPU" if a.alignment_type == 1 else ""))
     print(f"Decision            : {a.tm_metric}-normalised TM > {a.tm_cutoff} = too similar"
           + (f", hits with e-value > {a.max_evalue} ignored" if a.max_evalue is not None
              else ""))
@@ -204,7 +264,7 @@ def main():
         print("       the top hit for every design and nothing will pass.")
     print(f"Launch              : bash {sp}")
     print(f"Then                : python {SCRIPT_DIR}/08b_merge_specificity_csvs.py {out}"
-          if arrayed else f"Result              : {out}/specificity.csv")
+          if total_shards > 1 else f"Result              : {out}/specificity.csv")
     print("=" * 70)
     if a.submit:
         subprocess.run(["bash", str(sp)], check=True)

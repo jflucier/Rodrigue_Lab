@@ -51,9 +51,12 @@ import csv
 import gzip
 import json
 import math
+import os
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 FIELDS = "query,target,alntmscore,qtmscore,ttmscore,evalue,alnlen"
@@ -133,6 +136,55 @@ def build_query(pdb: Path, mode, cutoff, out: Path, macro=None, targ=None):
     return len({r for _c, r in keep})
 
 
+LOCK_POLL = 10          # seconds between checks while another process builds
+LOCK_STALE = 7200       # a lock older than this is assumed to be from a dead job
+
+
+def db_is_fresh(db_dir: Path, meta: dict, force: bool):
+    """True when the cached DB matches the proteome we are about to search."""
+    if force or not (db_dir / "db.dbtype").is_file():
+        return False, None
+    mp = db_dir / "db.meta.json"
+    if not mp.is_file():
+        return False, None
+    try:
+        cached = json.loads(mp.read_text())
+    except ValueError:
+        return False, None
+    return cached == meta, cached
+
+
+def acquire_db_lock(db_dir: Path):
+    """Exclusive create, or None if someone else holds it.
+
+    Several processes can reach the DB build at once -- workers forked inside
+    one job, and, more easily missed, independent SLURM array tasks that all
+    start against a cold cache. Concurrent createdb calls writing the same
+    files leave a DB that is corrupt rather than absent, so the failure would
+    surface as wrong hits, not as a crash.
+    """
+    lock = db_dir / "db.lock"
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(fd, f"{socket.gethostname()} pid {os.getpid()} "
+                     f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+        os.close(fd)
+        return lock
+    except FileExistsError:
+        try:
+            age = time.time() - lock.stat().st_mtime
+        except OSError:
+            return None          # vanished between the two calls; retry
+        if age > LOCK_STALE:
+            print(f"[WARN] {lock} is {age / 3600:.1f} h old; assuming the process "
+                  f"that made it died and taking it over.")
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -173,8 +225,19 @@ def main():
                          "Foldseek already parallelises over queries inside one job, so "
                          "split only if walltime or preemption forces it.")
     ap.add_argument("--n-shards", type=int, default=1)
+    ap.add_argument("--build-db-only", action="store_true",
+                    help="build (or refresh) the proteome DB and exit before "
+                         "searching. Run this once before launching several shard "
+                         "processes in parallel: concurrent builds of the same DB "
+                         "would race and corrupt it.")
+    ap.add_argument("--gpu", action="store_true",
+                    help="run the Foldseek prefilter on the GPU. Needs a CUDA build "
+                         "and a padded copy of the proteome DB, which this script "
+                         "builds once (db_pad, beside db) and reuses. The TM-align "
+                         "step stays on CPU with --alignment-type 1, so the win is "
+                         "on the prefilter only.")
     ap.add_argument("--foldseek-args", default="",
-                    help="extra flags appended to easy-search verbatim, e.g. '--gpu 1'. "
+                    help="extra flags appended to easy-search verbatim, e.g. '--max-seqs 1000'. "
                          "Check your build with 'foldseek easy-search --help'.")
     ap.add_argument("--macrocycle-chain", default=None)
     ap.add_argument("--target-chain", default=None)
@@ -279,41 +342,86 @@ def main():
     struct_files = sorted(prot.glob("*.pdb")) + sorted(prot.glob("*.pdb.gz"))
     newest = max((f.stat().st_mtime for f in struct_files), default=0.0)
     meta = {"n_structures": n_prot, "newest_mtime": round(newest, 3), "source": str(prot)}
-    cached = None
-    if meta_path.is_file():
+    pad = db_dir / "db_pad"
+    waited = 0
+    while True:
+        fresh, cached = db_is_fresh(db_dir, meta, a.force_db)
+        pad_ok = (not a.gpu) or (db_dir / "db_pad.dbtype").is_file()
+        if fresh and pad_ok:
+            if waited:
+                print(f"[*] another process finished the DB after {waited}s")
+            print(f"[*] reusing Foldseek DB at {db_dir} ({n_prot} structures)")
+            break
+
+        lock = acquire_db_lock(db_dir)
+        if lock is None:
+            waited += LOCK_POLL
+            if waited % 60 == 0 or waited == LOCK_POLL:
+                print(f"[*] another process is building the DB in {db_dir}; "
+                      f"waiting ({waited}s)", flush=True)
+            time.sleep(LOCK_POLL)
+            continue
+
         try:
-            cached = json.loads(meta_path.read_text())
-        except ValueError:
-            cached = None
-    fresh = (db_dir / "db.dbtype").is_file() and cached == meta and not a.force_db
-    if fresh:
-        print(f"[*] reusing Foldseek DB at {db_dir} ({n_prot} structures)")
-    else:
-        if cached and cached != meta:
-            print(f"[*] proteome changed since the DB was built "
-                  f"({cached.get('n_structures')} -> {n_prot} structures); rebuilding")
-        print(f"[*] building Foldseek DB from {prot} -> {db_dir} ...", flush=True)
-        # Name the structure files explicitly rather than handing Foldseek the
-        # directory: the DB now lives in a subdirectory of the proteome, and a
-        # directory scan could otherwise try to read the DB's own files back in
-        # as structures. Falls back to the directory form only if the argument
-        # list would be too long for exec().
-        argv_bytes = sum(len(str(f)) + 1 for f in struct_files)
-        if struct_files and argv_bytes < 1_000_000:
-            cmd_db = [fs, "createdb", *map(str, struct_files), str(db)]
-        else:
-            print(f"[WARN] {len(struct_files)} paths ({argv_bytes // 1024} KiB) is too "
-                  f"long to pass explicitly; handing Foldseek the directory instead. "
-                  f"If it tries to read {db_dir.name}/ as structures, move the DB out "
-                  f"with --db-dir.")
-            cmd_db = [fs, "createdb", str(prot), str(db)]
-        subprocess.run(cmd_db, check=True)
-        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+            # Re-check under the lock: the holder we queued behind may have
+            # just finished the work we were about to redo.
+            fresh, cached = db_is_fresh(db_dir, meta, a.force_db)
+            if not fresh:
+                if cached and cached != meta:
+                    print(f"[*] proteome changed since the DB was built "
+                          f"({cached.get('n_structures')} -> {n_prot} structures); "
+                          f"rebuilding")
+                print(f"[*] building Foldseek DB from {prot} -> {db_dir} ...",
+                      flush=True)
+                # Name the structure files explicitly rather than handing Foldseek
+                # the directory: the DB now lives in a subdirectory of the
+                # proteome, and a directory scan could otherwise try to read the
+                # DB's own files back in as structures. Falls back to the
+                # directory form only if the argument list would be too long for
+                # exec().
+                argv_bytes = sum(len(str(f)) + 1 for f in struct_files)
+                if struct_files and argv_bytes < 1_000_000:
+                    cmd_db = [fs, "createdb", *map(str, struct_files), str(db)]
+                else:
+                    print(f"[WARN] {len(struct_files)} paths "
+                          f"({argv_bytes // 1024} KiB) is too long to pass "
+                          f"explicitly; handing Foldseek the directory instead. "
+                          f"If it tries to read {db_dir.name}/ as structures, move "
+                          f"the DB out with --db-dir.")
+                    cmd_db = [fs, "createdb", str(prot), str(db)]
+                subprocess.run(cmd_db, check=True)
+                meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+            # Foldseek will not touch the GPU for a plain createdb database; it
+            # needs a padded copy. Built once beside the DB, rebuilt whenever the
+            # DB itself was.
+            if a.gpu and (not (db_dir / "db_pad.dbtype").is_file() or not fresh):
+                print(f"[*] building padded (GPU) DB {pad} ...", flush=True)
+                subprocess.run([fs, "makepaddedseqdb", str(db), str(pad),
+                                "--threads", str(a.threads)], check=True)
+        finally:
+            try:
+                lock.unlink()
+            except OSError:
+                pass
+        break
+
+    target_db = db
+    extra = a.foldseek_args.split()
+    if a.gpu:
+        target_db = pad
+        if "--gpu" not in extra:
+            extra += ["--gpu", "1"]
+
+    if a.build_db_only:
+        print(f"[*] --build-db-only: DB ready at {db_dir}; exiting before the search.")
+        return
 
     res = out / f"foldseek_hits{tag}.tsv"
-    cmd = [fs, "easy-search", str(qdir), str(db), str(res), str(out / f"fs_tmp{tag}"),
+    cmd = [fs, "easy-search", str(qdir), str(target_db), str(res),
+           str(out / f"fs_tmp{tag}"),
            "--format-output", FIELDS, "--alignment-type", str(a.alignment_type),
-           "-e", a.evalue, "--threads", str(a.threads)] + a.foldseek_args.split()
+           "-e", a.evalue, "--threads", str(a.threads)] + extra
     print("[*] " + " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True)
 
