@@ -57,8 +57,8 @@ import sys
 from pathlib import Path
 
 FIELDS = "query,target,alntmscore,qtmscore,ttmscore,evalue,alnlen"
-COLS = ["design", "query_res", "n_hits", "best_hit", "best_tm", "best_evalue",
-        "passed", "error"]
+COLS = ["design", "query_res", "n_hits", "best_hit", "best_tm", "best_qtm", "best_ttm",
+        "best_alntm", "best_evalue", "best_alnlen", "passed", "error"]
 
 
 def read_pdb_atoms(path: Path):
@@ -147,6 +147,17 @@ def main():
                     help="heavy-atom distance defining the epitope (A)")
     ap.add_argument("--tm-cutoff", type=float, default=0.5,
                     help="reject a design with any off-target hit at or above this TM-score")
+    ap.add_argument("--tm-metric", choices=("query", "target", "aln", "max"),
+                    default="query",
+                    help="which TM-score decides. 'query' (default) normalises by the "
+                         "query, so a short proteome entry matching one fragment of it "
+                         "cannot score high. 'target' normalises by the hit, 'max' takes "
+                         "the largest of the three -- both inflate scores badly when the "
+                         "two chains differ in length. All three are recorded regardless.")
+    ap.add_argument("--max-evalue", type=float, default=None, metavar="E",
+                    help="ignore hits weaker than this Foldseek e-value. A high TM with a "
+                         "poor e-value usually means a short or partial alignment rather "
+                         "than a real fold match.")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
                     help="hit names containing any of these are ignored: the intended "
                          "target, and homologs you accept binding to")
@@ -217,7 +228,9 @@ def main():
         # one query answers for all of them. Only the epitope and the macrocycle
         # are per-design.
         items = items[:1]
-        print("[*] query=target: one shared query for the whole set")
+        print(f"[*] query=target: ONE shared query, the target chain taken from "
+              f"{items[0][0]}. The single row in specificity.csv describes the TARGET, "
+              f"not that design -- every design against this target shares its verdict.")
 
     rows = []
     for design, pdb in items:
@@ -313,16 +326,24 @@ def main():
             q, t = Path(p[0]).stem, p[1]
             if any(x and x in t for x in a.exclude):
                 continue
-            tm = max(float(v) for v in p[2:5])     # best of aln/query/target TM
-            hits.setdefault(q, []).append((tm, t, p[5]))
+            aln, qtm, ttm = (float(v) for v in p[2:5])
+            ev = float(p[5])
+            if a.max_evalue is not None and ev > a.max_evalue:
+                continue
+            tm = {"query": qtm, "target": ttm, "aln": aln,
+                  "max": max(aln, qtm, ttm)}[a.tm_metric]
+            hits.setdefault(q, []).append((tm, t, aln, qtm, ttm, p[5], p[6]))
 
     for r in rows:
         if r["error"]:
             continue
-        h = sorted(hits.get(r["design"], []), reverse=True)
+        h = sorted(hits.get(r["design"], []), key=lambda x: -x[0])
         r["n_hits"] = str(len(h))
         if h:
-            r["best_tm"], r["best_hit"], r["best_evalue"] = f"{h[0][0]:.3f}", h[0][1], h[0][2]
+            tm, name, aln, qtm, ttm, ev, alnlen = h[0]
+            r.update(best_tm=f"{tm:.3f}", best_hit=name, best_alntm=f"{aln:.3f}",
+                     best_qtm=f"{qtm:.3f}", best_ttm=f"{ttm:.3f}",
+                     best_evalue=ev, best_alnlen=alnlen)
         r["passed"] = str(not h or h[0][0] < a.tm_cutoff)
 
     with open(out / f"specificity{tag}.csv", "w", newline="") as fh:
@@ -339,11 +360,19 @@ def main():
 
     scored = [r for r in rows if r["passed"]]
     print(f"\npassed {len(passed)}/{len(scored)} "
-          f"(no off-target hit at TM >= {a.tm_cutoff})")
+          f"(no off-target hit at {a.tm_metric}-normalised TM >= {a.tm_cutoff}"
+          + (f", e-value <= {a.max_evalue}" if a.max_evalue is not None else "") + ")")
     tms = sorted(float(r["best_tm"]) for r in scored if r["best_tm"])
     if tms:
         print(f"best off-target TM: min {tms[0]:.3f}  median "
               f"{tms[len(tms)//2]:.3f}  max {tms[-1]:.3f}")
+    flagged = [r for r in scored if r["passed"] == "False" and r["best_evalue"]]
+    weak = [r for r in flagged if float(r["best_evalue"]) > 1e-3]
+    if weak:
+        print(f"[WARN] {len(weak)}/{len(flagged)} rejection(s) rest on a hit with "
+              f"e-value > 1e-3, i.e. a statistically weak match. Check best_alnlen "
+              f"against query_res: a short alignment inflates TM, especially with "
+              f"--tm-metric target or max. Consider --max-evalue 1e-3.")
     if a.exclude:
         print(f"excluded hit names containing: {a.exclude}")
     else:
