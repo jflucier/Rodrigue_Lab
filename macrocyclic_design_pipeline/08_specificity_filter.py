@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""
+08_specificity_filter.py
+
+Negative design: rejects designs whose binding interface recurs elsewhere in a
+proteome, using Foldseek structural search.
+
+Every earlier step asks "does this design bind the target?". This is the only
+step that asks "does it bind ANYTHING ELSE?", which no generator in the pipeline
+addresses. For an in-cell application the off-target set is the host proteome;
+for a chemically synthesized binder it is whatever you would expose it to.
+
+The proteome is just a directory of structures (--proteome-dir), .pdb or
+.pdb.gz, so the same step works for an E. coli target, a human one, or any
+other off-target set:
+
+    AFDB E. coli  UP000000625_83333_ECOLI
+    AFDB human    UP000005640_9606_HUMAN
+    (https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/)
+
+QUERY MODES (--query). What actually gets searched per design:
+
+  epitope     (default) the target residues each design contacts, extracted as
+              a structural motif. This is what "interface geometry recurs on
+              abundant cytoplasmic proteins" means: does any other protein
+              present a similar surface to the one this design grips? It is
+              per-design, because different designs grip different patches.
+              CAVEAT: these motifs are 10-30 residues and often discontinuous,
+              and TM-score on something that small is noisy. Treat a hit as a
+              flag to inspect, not a verdict. Raising --contact-cutoff gives a
+              larger, better-behaved motif at the cost of specificity.
+  macrocycle  the designed cyclic peptide itself. Robust to run, but it answers
+              "does this peptide resemble something in the proteome", which is
+              a different question from off-target binding.
+  target      the whole target chain, once, independent of the designs. The
+              cheapest sanity check: if the target itself has close structural
+              relatives in the proteome, EVERY design against it carries
+              off-target risk and no per-design filter will save you. Worth
+              running first.
+
+EXCLUDING THE INTENDED TARGET. When the target is itself in the proteome (an
+E. coli target searched against E. coli), its own entry is the top hit for
+every query and would reject everything. Pass --exclude with its accession or
+filename fragment. Known homologs you accept binding to belong there too: a
+Mcl1 binder will always hit BCL-xL and the rest of the BCL-2 family, so without
+an exclusion list a human-proteome search rejects every Mcl1 design -- which
+tells you the family is conserved, not that your designs are bad.
+"""
+import argparse
+import csv
+import gzip
+import json
+import math
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+FIELDS = "query,target,alntmscore,qtmscore,ttmscore,evalue,alnlen"
+COLS = ["design", "query_res", "n_hits", "best_hit", "best_tm", "best_evalue",
+        "passed", "error"]
+
+
+def read_pdb_atoms(path: Path):
+    """[(chain, resseq, atomname, (x,y,z), raw_line)] from ATOM records."""
+    op = gzip.open if path.suffix == ".gz" else open
+    out = []
+    with op(path, "rt") as fh:
+        for line in fh:
+            if line.startswith("ATOM"):
+                out.append((line[21], line[22:27], line[12:16].strip(),
+                            (float(line[30:38]), float(line[38:46]), float(line[46:54])),
+                            line.rstrip("\n")))
+    return out
+
+
+def split_chains(atoms):
+    chains, order = {}, []
+    for a in atoms:
+        if a[0] not in chains:
+            chains[a[0]] = []
+            order.append(a[0])
+        chains[a[0]].append(a)
+    return [(c, chains[c]) for c in order]
+
+
+def pick_chains(atoms, macro=None, targ=None):
+    """macrocycle = the shorter chain, as everywhere else in this pipeline."""
+    ch = split_chains(atoms)
+    sizes = {c: len({a[1] for a in ats}) for c, ats in ch}
+    if macro and targ:
+        return macro, targ
+    if len(ch) < 2:
+        raise RuntimeError(f"expected 2 chains, found {list(sizes)}")
+    ordered = sorted(sizes, key=lambda c: sizes[c])
+    return ordered[0], ordered[-1]
+
+
+def write_subset(atoms, keep, out: Path):
+    """keep = set of (chain, resseq). Renumbers nothing; Foldseek only reads geometry."""
+    n = 0
+    with open(out, "w") as fh:
+        for chain, res, _name, _xyz, raw in atoms:
+            if (chain, res) in keep:
+                fh.write(raw + "\n")
+                n += 1
+        fh.write("END\n")
+    return n
+
+
+def build_query(pdb: Path, mode, cutoff, out: Path, macro=None, targ=None):
+    """Returns the number of residues in the query structure."""
+    atoms = read_pdb_atoms(pdb)
+    mc, tc = pick_chains(atoms, macro, targ)
+    if mode == "macrocycle":
+        keep = {(c, r) for c, r, *_ in atoms if c == mc}
+    elif mode == "target":
+        keep = {(c, r) for c, r, *_ in atoms if c == tc}
+    else:                                              # epitope
+        binder = [a[3] for a in atoms if a[0] == mc]
+        keep = set()
+        c2 = cutoff * cutoff
+        for chain, res, _name, (x, y, z), _raw in atoms:
+            if chain != tc or (chain, res) in keep:
+                continue
+            for (bx, by, bz) in binder:
+                if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
+                    keep.add((chain, res))
+                    break
+    if not keep:
+        raise RuntimeError(f"no residues selected for mode {mode}")
+    write_subset(atoms, keep, out)
+    return len({r for _c, r in keep})
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hits-tsv", required=True, help="design<TAB>complex_pdb")
+    ap.add_argument("--proteome-dir", required=True,
+                    help="directory of .pdb/.pdb.gz to search against")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--designs-csv", default=None,
+                    help="restrict to this CSV's 'design' column (e.g. rosetta_selection.csv)")
+    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"), default="epitope")
+    ap.add_argument("--contact-cutoff", type=float, default=5.0,
+                    help="heavy-atom distance defining the epitope (A)")
+    ap.add_argument("--tm-cutoff", type=float, default=0.5,
+                    help="reject a design with any off-target hit at or above this TM-score")
+    ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
+                    help="hit names containing any of these are ignored: the intended "
+                         "target, and homologs you accept binding to")
+    ap.add_argument("--foldseek", default="foldseek")
+    ap.add_argument("--threads", type=int, default=16)
+    ap.add_argument("--alignment-type", type=int, default=1,
+                    help="1 = TMalign (default; gives real TM-scores). 2 = 3Di+AA, faster")
+    ap.add_argument("--evalue", default="10",
+                    help="Foldseek -e. Permissive on purpose: a weak-but-real structural "
+                         "match is exactly what this step is looking for")
+    ap.add_argument("--shard", type=int, default=None, metavar="I",
+                    help="process only shard I of --n-shards (1-based). Rarely needed: "
+                         "Foldseek already parallelises over queries inside one job, so "
+                         "split only if walltime or preemption forces it.")
+    ap.add_argument("--n-shards", type=int, default=1)
+    ap.add_argument("--foldseek-args", default="",
+                    help="extra flags appended to easy-search verbatim, e.g. '--gpu 1'. "
+                         "Check your build with 'foldseek easy-search --help'.")
+    ap.add_argument("--macrocycle-chain", default=None)
+    ap.add_argument("--target-chain", default=None)
+    ap.add_argument("--db-dir", default=None,
+                    help="where the Foldseek proteome DB lives. Default: "
+                         "<proteome-dir>/foldseek, i.e. with the proteome rather than "
+                         "inside this run's output, so every target and every run shares "
+                         "one DB instead of rebuilding it. Falls back to the output dir "
+                         "if that location is not writable.")
+    ap.add_argument("--force-db", action="store_true",
+                    help="rebuild the Foldseek DB even if a current one exists")
+    ap.add_argument("--keep-tmp", action="store_true",
+                    help="keep Foldseek's scratch directory")
+    a = ap.parse_args()
+
+    fs = shutil.which(a.foldseek) or (a.foldseek if Path(a.foldseek).is_file() else None)
+    if not fs:
+        raise SystemExit(f"[FATAL] foldseek not found: {a.foldseek!r}")
+    prot = Path(a.proteome_dir)
+    n_prot = len(list(prot.glob("*.pdb"))) + len(list(prot.glob("*.pdb.gz")))
+    if not n_prot:
+        raise SystemExit(f"[FATAL] no .pdb/.pdb.gz under {prot}")
+    out = Path(a.out_dir)
+    # Shard-tagged names so array tasks cannot overwrite each other's outputs.
+    tag = f".shard{a.shard}" if a.shard else ""
+    qdir = out / f"queries{tag}"
+    qdir.mkdir(parents=True, exist_ok=True)
+
+    paths = {}
+    for line in Path(a.hits_tsv).read_text().splitlines():
+        if line.strip():
+            d, p = line.split("\t")[:2]
+            paths[d] = p
+    if a.designs_csv:
+        with open(a.designs_csv, newline="") as fh:
+            keep = {r["design"] for r in csv.DictReader(fh) if r.get("design")}
+        paths = {d: p for d, p in paths.items() if d in keep}
+    if not paths:
+        raise SystemExit("no designs to check")
+    print(f"[*] {len(paths)} design(s) vs {n_prot} proteome structure(s) "
+          f"[query={a.query}]")
+
+    items = sorted(paths.items())
+    if a.shard:
+        if not 1 <= a.shard <= a.n_shards:
+            raise SystemExit(f"[FATAL] --shard {a.shard} outside 1..{a.n_shards}")
+        items = items[a.shard - 1::a.n_shards]
+        print(f"[*] shard {a.shard}/{a.n_shards}: {len(items)} of {len(paths)} design(s)")
+    if a.query == "target":
+        # The target chain is the same structure whichever design engages it, so
+        # one query answers for all of them. Only the epitope and the macrocycle
+        # are per-design.
+        items = items[:1]
+        print("[*] query=target: one shared query for the whole set")
+
+    rows = []
+    for design, pdb in items:
+        row = {c: "" for c in COLS}
+        row["design"] = design
+        try:
+            row["query_res"] = str(build_query(
+                Path(pdb), a.query, a.contact_cutoff, qdir / f"{design}.pdb",
+                a.macrocycle_chain, a.target_chain))
+        except Exception as e:                                    # noqa: BLE001
+            row["error"] = str(e)[:200]
+            print(f"[WARN] {design}: {row['error']}", flush=True)
+        rows.append(row)
+    n_q = len(list(qdir.glob("*.pdb")))
+    if not n_q:
+        raise SystemExit("[FATAL] no query structures were built")
+    sizes = [int(r["query_res"]) for r in rows if r["query_res"]]
+    print(f"[*] built {n_q} quer(y/ies), {min(sizes)}-{max(sizes)} residues "
+          f"(median {sorted(sizes)[len(sizes)//2]})")
+    if a.query == "epitope" and sorted(sizes)[len(sizes) // 2] < 15:
+        print("[WARN] epitope motifs this small give noisy TM-scores. Consider "
+              "--contact-cutoff 8 for a larger motif, or --query target for a "
+              "coarse but reliable answer.")
+
+    # The DB describes the proteome, not this run, so it is cached beside the
+    # proteome and shared by every target searched against it.
+    if a.db_dir:
+        db_dir = Path(a.db_dir)
+    else:
+        db_dir = prot / "foldseek"
+        try:
+            db_dir.mkdir(parents=True, exist_ok=True)
+            (db_dir / ".w").touch()
+            (db_dir / ".w").unlink()
+        except OSError:
+            db_dir = out / "proteome_db"
+            print(f"[WARN] {prot.parent} is not writable; keeping the DB in {db_dir}. "
+                  f"It will be rebuilt for every run -- pass --db-dir to put it "
+                  f"somewhere shared.")
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db = db_dir / "db"
+    meta_path = db_dir / "db.meta.json"
+
+    # Cheap staleness check: a DB built before structures were added or replaced
+    # would silently search an incomplete proteome.
+    struct_files = sorted(prot.glob("*.pdb")) + sorted(prot.glob("*.pdb.gz"))
+    newest = max((f.stat().st_mtime for f in struct_files), default=0.0)
+    meta = {"n_structures": n_prot, "newest_mtime": round(newest, 3), "source": str(prot)}
+    cached = None
+    if meta_path.is_file():
+        try:
+            cached = json.loads(meta_path.read_text())
+        except ValueError:
+            cached = None
+    fresh = (db_dir / "db.dbtype").is_file() and cached == meta and not a.force_db
+    if fresh:
+        print(f"[*] reusing Foldseek DB at {db_dir} ({n_prot} structures)")
+    else:
+        if cached and cached != meta:
+            print(f"[*] proteome changed since the DB was built "
+                  f"({cached.get('n_structures')} -> {n_prot} structures); rebuilding")
+        print(f"[*] building Foldseek DB from {prot} -> {db_dir} ...", flush=True)
+        # Name the structure files explicitly rather than handing Foldseek the
+        # directory: the DB now lives in a subdirectory of the proteome, and a
+        # directory scan could otherwise try to read the DB's own files back in
+        # as structures. Falls back to the directory form only if the argument
+        # list would be too long for exec().
+        argv_bytes = sum(len(str(f)) + 1 for f in struct_files)
+        if struct_files and argv_bytes < 1_000_000:
+            cmd_db = [fs, "createdb", *map(str, struct_files), str(db)]
+        else:
+            print(f"[WARN] {len(struct_files)} paths ({argv_bytes // 1024} KiB) is too "
+                  f"long to pass explicitly; handing Foldseek the directory instead. "
+                  f"If it tries to read {db_dir.name}/ as structures, move the DB out "
+                  f"with --db-dir.")
+            cmd_db = [fs, "createdb", str(prot), str(db)]
+        subprocess.run(cmd_db, check=True)
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n")
+
+    res = out / f"foldseek_hits{tag}.tsv"
+    cmd = [fs, "easy-search", str(qdir), str(db), str(res), str(out / f"fs_tmp{tag}"),
+           "--format-output", FIELDS, "--alignment-type", str(a.alignment_type),
+           "-e", a.evalue, "--threads", str(a.threads)] + a.foldseek_args.split()
+    print("[*] " + " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True)
+
+    hits = {}
+    with open(res) as fh:
+        for line in fh:
+            p = line.rstrip("\n").split("\t")
+            if len(p) < 7:
+                continue
+            q, t = Path(p[0]).stem, p[1]
+            if any(x and x in t for x in a.exclude):
+                continue
+            tm = max(float(v) for v in p[2:5])     # best of aln/query/target TM
+            hits.setdefault(q, []).append((tm, t, p[5]))
+
+    for r in rows:
+        if r["error"]:
+            continue
+        h = sorted(hits.get(r["design"], []), reverse=True)
+        r["n_hits"] = str(len(h))
+        if h:
+            r["best_tm"], r["best_hit"], r["best_evalue"] = f"{h[0][0]:.3f}", h[0][1], h[0][2]
+        r["passed"] = str(not h or h[0][0] < a.tm_cutoff)
+
+    with open(out / f"specificity{tag}.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    passed = [r for r in rows if r["passed"] == "True"]
+    with open(out / f"specificity_passed{tag}.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(passed)
+    if not a.keep_tmp:
+        shutil.rmtree(out / f"fs_tmp{tag}", ignore_errors=True)
+
+    scored = [r for r in rows if r["passed"]]
+    print(f"\npassed {len(passed)}/{len(scored)} "
+          f"(no off-target hit at TM >= {a.tm_cutoff})")
+    tms = sorted(float(r["best_tm"]) for r in scored if r["best_tm"])
+    if tms:
+        print(f"best off-target TM: min {tms[0]:.3f}  median "
+              f"{tms[len(tms)//2]:.3f}  max {tms[-1]:.3f}")
+    if a.exclude:
+        print(f"excluded hit names containing: {a.exclude}")
+    else:
+        print("[WARN] no --exclude given. If the target is in this proteome, its own "
+              "entry is the top hit for every design and everything will fail.")
+    print(f"-> {out / ('specificity' + tag + '.csv')}")
+    print(f"   (Foldseek DB cached at {db_dir}; reused by later runs and other targets)")
+
+
+if __name__ == "__main__":
+    main()

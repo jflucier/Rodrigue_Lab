@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""
+08_generate_specificity_pipeline.py
+
+Writes the SLURM job for 08_specificity_filter.py. Foldseek wants a GPU, so
+this must not be run on the login node.
+
+ONE JOB, NOT AN ARRAY, BY DEFAULT. Foldseek parallelises across queries inside
+a single process and searches them all against one database in one pass, so
+splitting the designs into array tasks mostly duplicates database loading for
+no gain. --n-shards > 1 writes an array instead, for when walltime or a
+preemptible queue forces a split; 08b_merge_specificity_csvs.py then stitches
+the per-shard CSVs back together.
+
+Run the cheap check first:
+    --query target     one query, the whole target chain. If the target has
+                       close structural relatives in the proteome, every design
+                       against it carries off-target risk and no per-design
+                       filter helps. Also builds the shared Foldseek DB.
+then the per-design pass with --query epitope.
+"""
+import argparse
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+TEMPLATE = r"""#!/bin/bash
+#SBATCH --job-name=mcy_specificity
+#SBATCH --partition=__QUEUE__
+#SBATCH --output=__OUT__/logs/specificity_%A___ARRAY_SUFFIX__.log
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=__CPUS__
+#SBATCH --mem=__MEM__
+#SBATCH --time=__TIME__
+#SBATCH --gres=gpu:__GPUS__
+#SBATCH --requeue
+
+set -uo pipefail
+OUT="__OUT__"
+mkdir -p "${OUT}/logs"
+echo "=== specificity ${SLURM_ARRAY_TASK_ID:-single} on $(hostname) ==="
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>/dev/null || \
+    echo "[WARN] no GPU visible; Foldseek will fall back to CPU"
+
+__SHARD_ARGS__
+
+apptainer exec --nv -B "__BIND_PATH__,__SCRIPT_DIR__" "__SIF__" \
+    python3 "__SCRIPT_DIR__/08_specificity_filter.py" \
+    --hits-tsv "__HITS_TSV__" \
+    --proteome-dir "__PROTEOME__" \
+    --out-dir "${OUT}" \
+    --query "__QUERY__" \
+    --contact-cutoff __CONTACT__ \
+    --tm-cutoff __TM__ \
+    --threads __CPUS__ \
+    --alignment-type __ALNTYPE__ \
+    __DESIGNS_ARG__ __EXCLUDE_ARG__ __DB_ARG__ __FS_ARGS__ ${SHARD_ARGS}
+"""
+
+SUBMIT = r"""#!/bin/bash
+# submit_specificity.sh [ARRAY_RANGE]
+set -uo pipefail
+__SUBMIT_BODY__
+"""
+
+
+def fill(t, m):
+    for k, v in m.items():
+        t = t.replace(f"__{k}__", str(v))
+    return t
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hits-tsv", required=True)
+    ap.add_argument("--proteome-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--sif", required=True, help="foldseek container")
+    ap.add_argument("--designs-csv", default=None)
+    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"), default="epitope")
+    ap.add_argument("--contact-cutoff", type=float, default=5.0)
+    ap.add_argument("--tm-cutoff", type=float, default=0.5)
+    ap.add_argument("--exclude", nargs="*", default=[])
+    ap.add_argument("--db-dir", default=None)
+    ap.add_argument("--alignment-type", type=int, default=1)
+    ap.add_argument("--foldseek-args", default="")
+    ap.add_argument("--n-shards", type=int, default=1,
+                    help="1 (default) = a single job. >1 writes a SLURM array.")
+    ap.add_argument("--queue", default="gh-bio,gh-preempt-low")
+    ap.add_argument("--bind-path", default="/net/nfs-bio")
+    ap.add_argument("--cpus", type=int, default=16)
+    ap.add_argument("--gpus", type=int, default=1)
+    ap.add_argument("--mem", default="64G")
+    ap.add_argument("--time", default="04:00:00")
+    ap.add_argument("--max-concurrent", type=int, default=8)
+    ap.add_argument("--no-sif-check", action="store_true")
+    ap.add_argument("--submit", action="store_true")
+    a = ap.parse_args()
+
+    out, prot = Path(a.out_dir).resolve(), Path(a.proteome_dir).resolve()
+    (out / "logs").mkdir(parents=True, exist_ok=True)
+    n_prot = len(list(prot.glob("*.pdb"))) + len(list(prot.glob("*.pdb.gz")))
+    if not n_prot:
+        sys.exit(f"No .pdb/.pdb.gz under {prot}")
+    worker = SCRIPT_DIR / "08_specificity_filter.py"
+    if not worker.is_file():
+        sys.exit(f"Missing {worker}")
+
+    sif = str(Path(a.sif).resolve())
+    if not a.no_sif_check:
+        if not Path(sif).is_file():
+            sys.exit(f"[FATAL] no such container: {sif}")
+        try:
+            probe = subprocess.run(["apptainer", "exec", sif, "sh", "-c",
+                                    "command -v foldseek"],
+                                   capture_output=True, text=True)
+        except FileNotFoundError:
+            print("[WARN] apptainer not on PATH here, so the container could not be "
+                  "checked. Generating anyway; the job runs on a compute node where "
+                  "it should be available.")
+            probe = None
+        if probe is not None:
+            if probe.returncode != 0:
+                tail = (probe.stderr or "").strip().splitlines()
+                print(f"[FATAL] foldseek not on PATH inside {sif}")
+                if tail:
+                    print(f"        {tail[-1]}")
+                print("        (--no-sif-check skips this check.)")
+                sys.exit(1)
+            print(f"[*] foldseek: {probe.stdout.strip()} (in the image)")
+
+    if a.query == "target":
+        if a.n_shards != 1:
+            print("[*] --query target is a single shared query; forcing --n-shards 1")
+        a.n_shards = 1
+
+    arrayed = a.n_shards > 1
+    m = {
+        "OUT": out, "QUEUE": a.queue, "CPUS": a.cpus, "GPUS": a.gpus, "MEM": a.mem,
+        "TIME": a.time, "BIND_PATH": a.bind_path, "SCRIPT_DIR": SCRIPT_DIR, "SIF": sif,
+        "HITS_TSV": Path(a.hits_tsv).resolve(), "PROTEOME": prot, "QUERY": a.query,
+        "CONTACT": a.contact_cutoff, "TM": a.tm_cutoff, "ALNTYPE": a.alignment_type,
+        "ARRAY_SUFFIX": "%a" if arrayed else "0",
+        "SHARD_ARGS": ('SHARD_ARGS="--shard ${SLURM_ARRAY_TASK_ID} '
+                       f'--n-shards {a.n_shards}"' if arrayed else 'SHARD_ARGS=""'),
+        "DESIGNS_ARG": f'--designs-csv "{Path(a.designs_csv).resolve()}"' if a.designs_csv else "",
+        "EXCLUDE_ARG": ("--exclude " + " ".join(f'"{x}"' for x in a.exclude)) if a.exclude else "",
+        "DB_ARG": f'--db-dir "{Path(a.db_dir).resolve()}"' if a.db_dir else "",
+        "FS_ARGS": f'--foldseek-args "{a.foldseek_args}"' if a.foldseek_args else "",
+    }
+    m["SHARD_ARGS"] = m["SHARD_ARGS"]
+    body = fill(TEMPLATE, m).replace("__SHARD_ARGS__", m["SHARD_ARGS"])
+    (out / "specificity_step.slurm").write_text(body)
+
+    sub_body = (f'sbatch --array=${{1:-1-{a.n_shards}}}%{a.max_concurrent} '
+                f'"{out}/specificity_step.slurm"') if arrayed else \
+               f'sbatch "{out}/specificity_step.slurm"'
+    sp = out / "submit_specificity.sh"
+    sp.write_text(fill(SUBMIT, {"SUBMIT_BODY": sub_body}))
+    sp.chmod(0o755)
+
+    (out / "params.json").write_text(json.dumps(
+        {"hits_tsv": str(Path(a.hits_tsv).resolve()), "proteome_dir": str(prot),
+         "n_proteome": n_prot, "designs_csv": a.designs_csv, "query": a.query,
+         "contact_cutoff": a.contact_cutoff, "tm_cutoff": a.tm_cutoff,
+         "exclude": a.exclude, "alignment_type": a.alignment_type,
+         "foldseek_args": a.foldseek_args, "n_shards": a.n_shards,
+         "cpus": a.cpus, "gpus": a.gpus, "sif": sif}, indent=2) + "\n")
+
+    print("=" * 70)
+    print(f"Proteome            : {prot}  ({n_prot} structures)")
+    print(f"Query               : {a.query}"
+          + ("  (one shared query for the whole set)" if a.query == "target" else ""))
+    print(f"Jobs                : {'array of ' + str(a.n_shards) + ' shards' if arrayed else 'ONE job'}"
+          f"  ({a.cpus} cpus, {a.gpus} gpu, {a.mem}, {a.time})")
+    if not a.exclude:
+        print("[WARN] no --exclude: if the target is in this proteome, its own entry is")
+        print("       the top hit for every design and nothing will pass.")
+    print(f"Launch              : bash {sp}")
+    print(f"Then                : python {SCRIPT_DIR}/08b_merge_specificity_csvs.py {out}"
+          if arrayed else f"Result              : {out}/specificity.csv")
+    print("=" * 70)
+    if a.submit:
+        subprocess.run(["bash", str(sp)], check=True)
+
+
+if __name__ == "__main__":
+    main()
