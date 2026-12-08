@@ -41,8 +41,24 @@ import re
 import statistics
 from pathlib import Path
 
+# Columns carried over when --hits-csv is a table 06b already joined.
 CARRY = ["round", "sequence", "validation", "n_designs", "ipae_afcyc",
          "rmsd_afcyc_vs_input", "plddt_afcyc", "rmsd_boltz_vs_afcyc", "iptm_boltz"]
+
+# With step 06 retired there is no 06b output to join against, so step 07 does
+# the join itself from the step-04 and step-05 tables. Source column -> output
+# column, matching the names 06b used so downstream code sees one schema either
+# way.
+AF_DIRECT = [("rmsd", "rmsd_afcyc_vs_input"), ("ipae", "ipae_afcyc"),
+             ("ipae_m0", "ipae_m0_afcyc"), ("ipae_max", "ipae_max_afcyc"),
+             ("plddt", "plddt_afcyc")]
+CB_DIRECT = [("sequence", "sequence"), ("round", "round"),
+             ("rmsd_binder", "rmsd_boltz_vs_afcyc"),
+             ("rmsd_target", "rmsd_target_boltz_vs_afcyc"),
+             ("iptm", "iptm_boltz"), ("ptm", "ptm_boltz"),
+             ("confidence_score", "confidence_score_boltz"),
+             ("complex_plddt", "complex_plddt_boltz"),
+             ("complex_iplddt", "complex_iplddt_boltz")]
 
 
 def read(path):
@@ -82,8 +98,14 @@ def main():
     ap.add_argument("out_dir")
     ap.add_argument("--expected-tasks", type=int, default=None)
     ap.add_argument("--hits-csv", default=None,
-                    help="the hit list step 07 was run on; its columns are joined on "
-                         "'design' so the Rosetta and DL metrics sit side by side")
+                    help="a table 06b already joined (final_consensus_hits.csv). With "
+                         "step 06 retired, use --afcyc-csv and --cboltz-csv instead.")
+    ap.add_argument("--afcyc-csv", default=None, metavar="CSV",
+                    help="step-04 afcyc_filter_summary.csv; its iPAE / RMSD / pLDDT "
+                         "columns are joined on 'design'")
+    ap.add_argument("--cboltz-csv", default=None, metavar="CSV",
+                    help="step-05 consensus_hits.csv; its sequence, round and "
+                         "CyclicBoltz1 metrics are joined on 'design'")
     ap.add_argument("--select", action="store_true",
                     help="also write rosetta_selection.csv using the cutoffs below")
     ap.add_argument("--ddg-cutoff", type=float, default=-40.0, help="pass if ddG < this")
@@ -121,6 +143,27 @@ def main():
         h = hits.get(r["design"], {})
         for c in carry:
             r[c] = h.get(c, "")
+
+    for path, table, label in ((a.cboltz_csv, CB_DIRECT, "step-05"),
+                               (a.afcyc_csv, AF_DIRECT, "step-04")):
+        if not path:
+            continue
+        if not Path(path).is_file():
+            raise SystemExit(f"[FATAL] --{'cboltz' if label == 'step-05' else 'afcyc'}-csv: "
+                             f"no such file: {path}")
+        src = {r["design"]: r for r in read(path) if r.get("design")}
+        for r in rows:
+            s = src.get(r["design"], {})
+            for col, dst in table:
+                if not r.get(dst):
+                    r[dst] = s.get(col, "")
+        hit = sum(1 for r in rows if r.get(table[0][1]))
+        print(f"[*] {label} join: {hit}/{len(rows)} design(s) matched "
+              f"({len(src)} row(s) in {Path(path).name})")
+        if hit < len(rows):
+            miss = [r["design"] for r in rows if not r.get(table[0][1])]
+            print(f"[WARN] {len(miss)} design(s) absent from {Path(path).name}, "
+                  f"e.g. {miss[:3]}")
 
     fields = list(rows[0].keys())
     ok = [r for r in rows if not r["error"]]
@@ -166,7 +209,8 @@ def main():
     if not has_ipae:
         print("[WARN] no ipae_afcyc column; the iPAE list will be empty and the "
               "selection reduces to the Rosetta cutoffs alone. Pass --hits-csv "
-              "pointing at a file carrying ipae_afcyc (06b writes one).")
+              "pointing at a file carrying ipae_afcyc, or --afcyc-csv at the "
+              "step-04 summary.")
     for r in ok:
         ddg, sap, cms = fnum(r["ddg"]), fnum(r["sap"]), fnum(r["cms"])
         ipae = fnum(r.get("ipae_afcyc"))

@@ -37,6 +37,8 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 2b | `02b_normalize_chains.py` | **Required.** Relabels chains so macrocycle=A, target=B (see caveat below) |
 | 3 | `03_generate_sequence_design_cycle_pipeline.py` | N× [ProteinMPNN → PyRosetta FastRelax + `PeptideCyclizeMover`] |
 | 3c | `03c_bin_by_length_round.py` | Design counts per length per round (reporting only) |
+| 3d | `03d_check_cyclization.py` | **QC: measures the macrocycle N-to-C gap.** Run after every step-3 round |
+| 3e | `03e_recyclize.py` | Re-closes existing design models with the relax half of step 3 only |
 | 4 | `04_generate_afcyc_pipeline.py` | AfCycDesign re-prediction; filters on normalized iPAE / Cα RMSD |
 | 4b | `04b_merge_afcyc_csvs.py` | Merges every round's task CSVs → one `afcyc_filter_summary.csv` |
 | 4c | `04c_derive_target_cutoff.py` | Derives an RMSD/iPAE cutoff from the score distribution |
@@ -115,6 +117,39 @@ python ${PIPE}/02b_normalize_chains.py \
 
 ### 3. Sequence design + cyclization
 
+Three things bite here. Read them before launching: this stage is the longest
+in the pipeline and all three failure modes are silent.
+
+**1. The score function must carry `chainbreak`.** `03b_fastrelax_worker.py`
+declares the head-to-tail bond and adds the CUTPOINT variants, but FastRelax
+only closes what the score function charges it for. Without a `chainbreak`
+weight in `fast_relax_cyclize.xml`, rings drift open a little more each MPNN
+round and the pipeline quietly produces peptides that are not macrocycles. In
+the first Mcl1 campaign this left only 19% of the hit list closed to within
+1.5 A, with the median gap rising 2.00 → 2.55 → 2.71 → 2.74 A over rounds 1-4.
+Nothing downstream can detect it: AfCycDesign and CyclicBoltz1 both impose
+cyclic position encoding and will predict a closed macrocycle from an open
+backbone. Verify before every run:
+
+```bash
+grep -c '<Reweight scoretype="chainbreak"' ${PIPE}/fast_relax_cyclize.xml   # must print 1
+```
+
+(Match the `Reweight` element, not the bare word: the comment above it also
+says "chainbreak", so a plain `grep -c chainbreak` prints 2 and tells you
+nothing about whether the weight is actually set.)
+
+**2. There is no `--xml` option.** The generator copies
+`fast_relax_cyclize.xml` from beside itself into `<out-dir>` at generation
+time, and the jobs read that copy. A stale `${PIPE}` means a whole campaign
+run with the wrong score function.
+
+**3. Re-running into an existing `--out-dir` is a no-op.** Every task hits a
+resume guard (`round N MPNN output exists, skipping` /
+`round N already relaxed, skipping`) and returns immediately. To genuinely
+rerun, use a new `--out-dir` or delete the old one first. Note that deleting
+it orphans steps 4-7, which reference those PDBs by path.
+
 ```bash
 python ${PIPE}/03_generate_sequence_design_cycle_pipeline.py \
   --backbones-dir ${BASE}/02_rfpeptides_runs_normalized/Mcl1 \
@@ -130,6 +165,25 @@ python ${PIPE}/03c_bin_by_length_round.py \
   --input ${BASE}/03_mpnn_outputs/Mcl1 \
   --n-rounds 4 --csv_prefix ${BASE}/03_mpnn_outputs/Mcl1
 ```
+
+**Check closure after round 1, not after round 4.** The job chain runs all
+rounds; a bad score function is cheapest to catch early.
+
+```bash
+for f in ${BASE}/03_mpnn_outputs/Mcl1/*/round1/*_r1.pdb; do
+  printf '%s\t%s\n' "$(basename "$f" .pdb)" "$f"
+done > /tmp/r1.tsv
+python ${PIPE}/03d_check_cyclization.py /tmp/r1.tsv --out /tmp/r1_cyc.csv
+```
+
+Expect a median near 1.3-1.5 A with most designs under 2.0. A median around
+2.0 A with only ~30% closed means the `chainbreak` weight is not in effect --
+kill the chain and fix it rather than paying for three more rounds.
+
+`03e_recyclize.py` re-closes existing design models using only the relax half
+of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
+test a change to the closure protocol, and `--worst-first` puts the most open
+backbones first, where a fix has to prove itself.
 
 ### 4. AfCycDesign filter
 
@@ -212,8 +266,15 @@ bash ${BASE}/07_rosetta_outputs/Mcl1/submit_rosetta.sh 1-1   # smoke test first
 
 python ${PIPE}/07b_merge_rosetta_csvs.py ${BASE}/07_rosetta_outputs/Mcl1 \
   --expected-tasks 1 \
-  --hits-csv ${BASE}/06_chai_outputs/Mcl1/final_consensus_hits.csv
+  --cboltz-csv ${BASE}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
+  --afcyc-csv ${BASE}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv
 ```
+
+With step 6 retired there is no `06b` output to join against, so `07b` does the
+join itself: `--cboltz-csv` brings the sequence, round and CyclicBoltz1 metrics,
+`--afcyc-csv` the iPAE / RMSD / pLDDT, under the same column names `06b` used.
+(`--hits-csv final_consensus_hits.csv` still works if a step-6 run exists.)
+`--select` needs `ipae_afcyc`, so it needs `--afcyc-csv`.
 
 **This is a measurement step, not a filter.** It computes ddG, SAP and CMS for
 every design and writes `rosetta_metrics.csv` with the full distribution;
