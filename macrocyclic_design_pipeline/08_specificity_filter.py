@@ -348,11 +348,21 @@ def main():
         db_dir = Path(a.db_dir)
     else:
         db_dir = prot / "foldseek"
+        # The probe filename must be unique per process. A shared name races
+        # when several workers start together: one creates it, another deletes
+        # it, and the first one's unlink() raises OSError -- so a perfectly
+        # writable directory is reported as read-only and every loser of the
+        # race rebuilds its own private copy of the DB.
+        probe = db_dir / f".w.{os.getpid()}"
         try:
             db_dir.mkdir(parents=True, exist_ok=True)
-            (db_dir / ".w").touch()
-            (db_dir / ".w").unlink()
+            probe.touch()
+            probe.unlink()
         except OSError:
+            try:
+                probe.unlink()
+            except OSError:
+                pass
             db_dir = out / "proteome_db"
             print(f"[WARN] {prot.parent} is not writable; keeping the DB in {db_dir}. "
                   f"It will be rebuilt for every run -- pass --db-dir to put it "
