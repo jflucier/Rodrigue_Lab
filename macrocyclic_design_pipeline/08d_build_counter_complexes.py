@@ -57,7 +57,8 @@ except ImportError:                                           # pragma: no cover
     sys.exit("[FATAL] 08d needs numpy for the Kabsch fit. Run it inside the "
              "Rosetta image (--sif), which has it, or pip install numpy.")
 
-REPORT = ["design", "hit", "hit_tm", "n_pairs", "fit_rmsd", "complex", "error"]
+REPORT = ["design", "hit", "hit_tm", "fit_on", "n_pairs", "fit_rmsd",
+          "complex", "error"]
 
 
 def alignment_pairs(qaln, taln, qstart, tstart):
@@ -155,6 +156,24 @@ def main():
     ap.add_argument("--tm-metric", choices=("query", "target", "aln"), default="query")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
                     help="the target's own accession")
+    ap.add_argument("--fit-on", choices=("epitope", "all"), default="epitope",
+                    help="which aligned positions the Kabsch fit uses. 'epitope' "
+                         "(default) uses only the design's own contact residues "
+                         "plus --fit-pad neighbours, so the BINDING SITE is "
+                         "superposed. 'all' uses every aligned position, which "
+                         "minimises whole-chain RMSD and leaves the groove off by "
+                         "a couple of Angstrom -- enough to bury the macrocycle in "
+                         "the paralog's backbone and make ddG meaningless "
+                         "(measured: median +13,877 kcal/mol).")
+    ap.add_argument("--fit-pad", type=int, default=2,
+                    help="residues on each side of a contact residue to include "
+                         "in the epitope fit")
+    ap.add_argument("--min-fit-pairs", type=int, default=8,
+                    help="fall back to the whole-chain fit below this many "
+                         "epitope pairs")
+    ap.add_argument("--contact-cutoff", type=float, default=5.0,
+                    help="heavy-atom distance defining a contact residue (A), "
+                         "for --fit-on epitope")
     ap.add_argument("--max-fit-rmsd", type=float, default=5.0,
                     help="refuse a graft whose CA superposition is worse than "
                          "this; the pose would be meaningless")
@@ -250,6 +269,10 @@ def main():
             mc, tc = _sf.pick_chains(atoms, a.macrocycle_chain, a.target_chain)
             tca = residue_ca(atoms, tc)
             macro = [x for x in atoms if x[0] == mc]
+            epi = ([q for q, _r, _w in _cons.epitope_positions(
+                        Path(pdb), a.contact_cutoff, a.macrocycle_chain,
+                        a.target_chain)[0]]
+                   if a.fit_on == "epitope" else [])
         except Exception as e:                                    # noqa: BLE001
             rows.append({"design": design, "hit": "", "hit_tm": "", "n_pairs": "",
                          "fit_rmsd": "", "complex": "", "error": str(e)[:200]})
@@ -259,9 +282,22 @@ def main():
             # every shard write its outputs under the last complex's name.
             cname = f"{design}__{name}"
             row = {"design": design, "hit": name, "hit_tm": f"{tm:.3f}",
-                   "n_pairs": "", "fit_rmsd": "", "complex": "", "error": ""}
-            P = [tca[q][1] for q, t in pairs if q in tca and t in hca]
-            Q = [hca[t][1] for q, t in pairs if q in tca and t in hca]
+                   "fit_on": a.fit_on, "n_pairs": "", "fit_rmsd": "",
+                   "complex": "", "error": ""}
+            use = pairs
+            if a.fit_on == "epitope" and not epi:
+                row["fit_on"] = "all (no contact residues)"
+            elif a.fit_on == "epitope":
+                keep = set()
+                for q in epi:
+                    keep.update(range(q - a.fit_pad, q + a.fit_pad + 1))
+                sub = [(q, t) for q, t in pairs if q in keep]
+                if len(sub) >= a.min_fit_pairs:
+                    use = sub
+                else:
+                    row["fit_on"] = "all (too few epitope pairs)"
+            P = [tca[q][1] for q, t in use if q in tca and t in hca]
+            Q = [hca[t][1] for q, t in use if q in tca and t in hca]
             row["n_pairs"] = len(P)
             if len(P) < 3:
                 row["error"] = f"only {len(P)} usable CA pair(s)"

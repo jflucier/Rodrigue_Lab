@@ -531,10 +531,21 @@ ASCII histogram — **read it before choosing a cutoff.** A bimodal split invite
 a threshold; a smooth continuum means rank and take a top fraction instead of
 inventing one.
 
-8d writes `graft_report.csv` with the CA superposition RMSD per (design,
-paralog) and refuses any graft worse than `--max-fit-rmsd` (default 5 Å), since
-a bad superposition makes the pose meaningless. At TM 0.85 expect sub-ångström
-fits; anything large means the alignment, not the design, is the problem.
+**The fit is local, not global** (`--fit-on epitope`, the default). Superposing
+on all aligned positions minimises whole-chain RMSD, which at TM 0.85 still
+leaves the groove a couple of ångström off — enough to put the macrocycle inside
+the paralog's backbone. Measured on 20 Mcl1 designs with a whole-chain fit: ddG
+median **+13,877 kcal/mol**, i.e. pure clash. Fitting on the design's own contact
+residues (plus `--fit-pad` neighbours) places the binding site instead. On a
+fixture whose groove is identical but whose far end is bent, the whole-chain fit
+displaces the macrocycle 1.5 Å and the epitope fit 0.00 Å. `--fit-on all`
+reproduces the old behaviour.
+
+8d writes `graft_report.csv` with the fit mode, the number of CA pairs used and
+the superposition RMSD per (design, paralog), and refuses any graft worse than
+`--max-fit-rmsd` (default 5 Å). Note that the RMSD is over the fitted subset, so
+epitope-mode values are small by construction — judge the result by the ddG
+distribution, not by this number.
 
 **The approximation:** the macrocycle keeps the pose it adopted on the target,
 and only step 7's FastRelax moves anything. That is standard cross-docking
