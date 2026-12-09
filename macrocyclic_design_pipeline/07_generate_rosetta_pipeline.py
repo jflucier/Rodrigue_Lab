@@ -168,7 +168,7 @@ def main():
     ap.add_argument("--no-pdb-output", action="store_true",
                     help="pass -out:nooutput; keeps only the scores")
     ap.add_argument("--max-designs", type=int, default=None, help="cap, e.g. 20 to smoke test")
-    ap.add_argument("--queue", default="gh-preempt-low")
+    ap.add_argument("--queue", default="gh-bio,gh-preempt-low")
     ap.add_argument("--bind-path", default="/net/nfs-bio")
     ap.add_argument("--chunk-size", type=int, default=200)
     ap.add_argument("--max-concurrent", type=int, default=30)
