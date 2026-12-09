@@ -531,6 +531,20 @@ ASCII histogram — **read it before choosing a cutoff.** A bimodal split invite
 a threshold; a smooth continuum means rank and take a top fraction instead of
 inventing one.
 
+**The gap is clamped** (`--clamp-at 0`). The graft is rigid, so a paralog whose
+groove cannot accommodate the macrocycle at all scores +2,480 rather than +12 —
+the sign is informative, the magnitude is not, and ranking on the raw number
+would put the worst clashes at the top of the list. The clamped gap is bounded
+by |ddG(target)| and reads as "no measurable binding to any paralog".
+`gap_raw` keeps the unclamped value and `n_bound` counts how many paralogs the
+design actually binds (ddG < `--bind-threshold`, default −20).
+
+Residual positive ddG is expected and is not a bug: `interface_metrics.xml`
+repacks and minimises side chains but never moves backbone — deliberately, since
+that is the protocol the target run used and changing it would make the two
+incomparable. A paralog whose groove differs at the backbone level simply cannot
+host the macrocycle in this pose, which is exactly what tier 2 is asking.
+
 **The fit is local, not global** (`--fit-on epitope`, the default). Superposing
 on all aligned positions minimises whole-chain RMSD, which at TM 0.85 still
 leaves the groove a couple of ångström off — enough to put the macrocycle inside

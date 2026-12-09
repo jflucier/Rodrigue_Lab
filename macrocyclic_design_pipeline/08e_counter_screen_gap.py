@@ -12,6 +12,13 @@ want: the design binds the target much better than the paralog. A gap near
 zero means the design cannot tell them apart. A negative gap means it prefers
 the paralog.
 
+The graft is rigid, so a paralog that cannot accommodate the macrocycle at all
+scores +2,480 rather than +12. The sign carries the information; the magnitude
+does not. `gap` therefore clamps the paralog ddG at --clamp-at (0 by default)
+before subtracting, which bounds it at |ddG(target)| and means "no measurable
+binding to any paralog". `gap_raw` keeps the unclamped number, and `n_bound`
+counts how many paralogs the design actually binds.
+
 Also prints the gap distribution, which is how you decide whether a cutoff is
 possible at all: a clean bimodal split invites one, a smooth continuum means
 you should rank and take a top fraction instead of pretending there is a
@@ -27,7 +34,7 @@ import csv
 from pathlib import Path
 
 COLS = ["design", "target_ddg", "worst_paralog", "worst_paralog_ddg", "gap",
-        "n_paralogs", "per_paralog", "error"]
+        "gap_raw", "n_paralogs", "n_bound", "per_paralog", "error"]
 
 
 def fnum(v):
@@ -96,6 +103,16 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sep", default="__",
                     help="separator 08d used between design and hit")
+    ap.add_argument("--clamp-at", type=float, default=0.0,
+                    help="paralog ddG above this is treated as this value when "
+                         "computing the gap. The graft is rigid, so a paralog "
+                         "whose groove cannot accommodate the macrocycle scores "
+                         "+2,480 rather than +12 -- the sign is meaningful, the "
+                         "magnitude is not, and ranking on it would put the worst "
+                         "clashes at the top. gap_raw keeps the unclamped value.")
+    ap.add_argument("--bind-threshold", type=float, default=-20.0,
+                    help="a paralog with ddG below this counts as bound, for "
+                         "n_bound")
     ap.add_argument("--gap-cutoff", type=float, default=None,
                     help="report how many designs clear this gap. Set it from "
                          "the printed distribution, not in advance.")
@@ -132,12 +149,15 @@ def main():
             continue
         # worst case = the paralog it binds best (most negative ddG)
         worst_hit = min(hits, key=lambda h: hits[h])
+        w = hits[worst_hit]
         rows.append({
             "design": design, "target_ddg": f"{t:.2f}",
             "worst_paralog": worst_hit,
-            "worst_paralog_ddg": f"{hits[worst_hit]:.2f}",
-            "gap": f"{hits[worst_hit] - t:.2f}",
+            "worst_paralog_ddg": f"{w:.2f}",
+            "gap": f"{min(w, a.clamp_at) - t:.2f}",
+            "gap_raw": f"{w - t:.2f}",
             "n_paralogs": len(hits),
+            "n_bound": sum(1 for v in hits.values() if v < a.bind_threshold),
             "per_paralog": ";".join(f"{h}={hits[h]:.2f}" for h in sorted(hits)),
             "error": "",
         })
@@ -155,8 +175,13 @@ def main():
     describe("target ddG", [fnum(r["target_ddg"]) for r in ok], "kcal/mol")
     describe("worst-paralog ddG", [fnum(r["worst_paralog_ddg"]) for r in ok],
              "kcal/mol")
-    describe("gap (paralog - target)", gaps, "kcal/mol")
+    describe("gap (clamped)", gaps, "kcal/mol")
+    describe("gap (raw)", [fnum(r["gap_raw"]) for r in ok], "kcal/mol")
     histogram(gaps)
+    nb = [int(r["n_bound"]) for r in ok]
+    print(f"\nparalogs bound (ddG < {a.bind_threshold}): "
+          f"{sum(1 for v in nb if v)}/{len(nb)} design(s) bind at least one; "
+          f"{sum(nb)} (design, paralog) pair(s) in total")
 
     n_neg = sum(1 for g in gaps if g <= 0)
     print(f"\n{n_neg}/{len(gaps)} design(s) bind a paralog at least as well as "
