@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+08d_build_counter_complexes.py
+
+Tier 2 of the specificity funnel: put each design's macrocycle into the frame
+of a paralog found by step 8, so step 7 can score it there.
+
+No structure prediction. Step 8's target-mode search already aligned the target
+chain to each hit residue by residue; that alignment gives matched CA pairs, a
+Kabsch fit gives the rigid transform, and applying it to the macrocycle lands
+the design on the paralog in its bound orientation. Writing the paralog plus
+the transformed macrocycle as one PDB produces a complex of exactly the shape
+step 7 already knows how to score.
+
+    08d  -> grafted complexes + hits.tsv + designs.csv
+    07   -> ddG / SAP / CMS on them, unmodified
+    08e  -> ddG(target) - ddG(paralog) per design
+
+WHAT THIS IS AND IS NOT. The macrocycle keeps the pose it adopted on the
+target; only step 7's FastRelax lets anything move. That is the standard
+cross-docking approximation and it is a ranking, not a verdict: it will not
+find a paralog that would bind the same macrocycle in a DIFFERENT mode, and a
+design it scores badly on a paralog may still bind it some other way. Designs
+at the ambiguous end belong in tier 3 (full co-folding), not in a decision.
+
+Requires a foldseek_hits.tsv carrying the alignment columns (qstart..taln),
+and numpy (for the Kabsch fit; the Rosetta image has it).
+"""
+import argparse
+import csv
+import gzip
+import importlib.util
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+_spec = importlib.util.spec_from_file_location(
+    "_spec_filter", SCRIPT_DIR / "08_specificity_filter.py")
+_sf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sf)
+
+_spec2 = importlib.util.spec_from_file_location(
+    "_cons", SCRIPT_DIR / "08c_epitope_conservation.py")
+_cons = importlib.util.module_from_spec(_spec2)
+_spec2.loader.exec_module(_cons)
+
+try:
+    import numpy as np
+except ImportError:                                           # pragma: no cover
+    sys.exit("[FATAL] 08d needs numpy for the Kabsch fit. Run it inside the "
+             "Rosetta image (--sif), which has it, or pip install numpy.")
+
+REPORT = ["design", "hit", "hit_tm", "n_pairs", "fit_rmsd", "complex", "error"]
+
+
+def alignment_pairs(qaln, taln, qstart, tstart):
+    """[(query position, hit position)] for aligned columns, both 1-based."""
+    out = []
+    q, t = int(qstart), int(tstart)
+    for cq, ct in zip(qaln, taln):
+        if cq != "-" and ct != "-":
+            out.append((q, t))
+        if cq != "-":
+            q += 1
+        if ct != "-":
+            t += 1
+    return out
+
+
+def residue_ca(atoms, chain):
+    """{1-based position in chain order: (resseq, (x,y,z))}, CA only."""
+    order, ca = [], {}
+    for c, res, name, xyz, _raw in atoms:
+        if c != chain:
+            continue
+        if res not in ca:
+            order.append(res)
+            ca[res] = None
+        if name == "CA" and ca[res] is None:
+            ca[res] = xyz
+    return {i + 1: (r, ca[r]) for i, r in enumerate(order) if ca[r] is not None}
+
+
+def kabsch(P, Q):
+    """Rigid transform taking P onto Q. Returns (R, t, rmsd)."""
+    Pc, Qc = P.mean(0), Q.mean(0)
+    H = (P - Pc).T @ (Q - Qc)
+    U, _S, Vt = np.linalg.svd(H)
+    d = np.sign(np.linalg.det(Vt.T @ U.T))
+    R = Vt.T @ np.diag([1.0, 1.0, d]) @ U.T
+    t = Qc - R @ Pc
+    rms = float(np.sqrt((((P @ R.T + t) - Q) ** 2).sum(1).mean()))
+    return R, t, rms
+
+
+def find_structure(proteome: Path, name: str):
+    for ext in (".pdb", ".pdb.gz", ".ent", ".ent.gz"):
+        p = proteome / (name + ext)
+        if p.is_file():
+            return p
+    hit = sorted(proteome.glob(f"{name}*.pdb*"))
+    return hit[0] if hit else None
+
+
+def write_complex(out: Path, hit_atoms, hit_chain, macro_atoms, R, t,
+                  target_letter="A", macro_letter="B"):
+    """Paralog unchanged + macrocycle moved into its frame, as a 2-chain PDB."""
+    n = 0
+    with open(out, "w") as fh:
+        for c, _res, _name, _xyz, raw in hit_atoms:
+            if c != hit_chain:
+                continue
+            fh.write(raw[:21] + target_letter + raw[22:] + "\n")
+            n += 1
+        fh.write("TER\n")
+        for _c, _res, _name, xyz, raw in macro_atoms:
+            x, y, z = (np.asarray(xyz) @ R.T) + t
+            fh.write(f"{raw[:21]}{macro_letter}{raw[22:30]}"
+                     f"{x:8.3f}{y:8.3f}{z:8.3f}{raw[54:]}\n")
+            n += 1
+        fh.write("TER\nEND\n")
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hits-tsv", required=True, help="design<TAB>pdb, from step 5")
+    ap.add_argument("--foldseek-hits", required=True)
+    ap.add_argument("--proteome-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--designs-csv", default=None,
+                    help="restrict to these designs; normally rosetta_selection.csv. "
+                         "Without it every design in --hits-tsv is grafted, which "
+                         "is rarely what you want at tier 2.")
+    ap.add_argument("--top-hits", type=int, default=3,
+                    help="how many proteome hits to graft onto, best TM first")
+    ap.add_argument("--tm-cutoff", type=float, default=0.5)
+    ap.add_argument("--tm-metric", choices=("query", "target", "aln"), default="query")
+    ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
+                    help="the target's own accession")
+    ap.add_argument("--max-fit-rmsd", type=float, default=5.0,
+                    help="refuse a graft whose CA superposition is worse than "
+                         "this; the pose would be meaningless")
+    ap.add_argument("--macrocycle-chain", default=None)
+    ap.add_argument("--target-chain", default=None)
+    a = ap.parse_args()
+
+    out = Path(a.out_dir).resolve()
+    (out / "complexes").mkdir(parents=True, exist_ok=True)
+    prot = Path(a.proteome_dir).resolve()
+
+    hits = _cons.load_hits(Path(a.foldseek_hits), a.tm_metric, a.tm_cutoff,
+                           a.exclude, a.top_hits)
+    if not hits:
+        sys.exit(f"[FATAL] no proteome hit at {a.tm_metric}-TM >= {a.tm_cutoff}. "
+                 f"Nothing to counter-screen -- which is the good outcome.")
+    print(f"[*] grafting onto {len(hits)} hit(s):")
+    loaded = {}
+    for name, (tm, p) in hits:
+        src = find_structure(prot, name)
+        if src is None:
+            sys.exit(f"[FATAL] no structure for {name} under {prot}")
+        atoms = _sf.read_pdb_atoms(src)
+        chain = max({c for c, *_ in atoms},
+                    key=lambda c: len({r for cc, r, *_ in atoms if cc == c}))
+        loaded[name] = (atoms, chain, residue_ca(atoms, chain),
+                        alignment_pairs(p[11], p[12], p[7], p[9]), tm)
+        print(f"      {name:<34} TM {tm:.3f}  {len(loaded[name][3])} aligned "
+              f"position(s)  <- {src.name}")
+
+    paths = {}
+    for line in Path(a.hits_tsv).read_text().splitlines():
+        p = line.rstrip("\n").split("\t")
+        if len(p) >= 2 and p[0] != "design":
+            paths[p[0]] = p[1]
+    if a.designs_csv:
+        with open(a.designs_csv, newline="") as fh:
+            rdr = csv.DictReader(fh)
+            keep = {r["design"] for r in rdr if r.get("design")} \
+                if rdr.fieldnames and "design" in rdr.fieldnames else set()
+        if not keep:                      # headerless or no 'design' column
+            with open(a.designs_csv, newline="") as fh:
+                keep = {r[0] for r in csv.reader(fh) if r}
+        paths = {d: p for d, p in paths.items() if d in keep}
+    if not paths:
+        sys.exit("[FATAL] no designs selected")
+    print(f"[*] {len(paths)} design(s) x {len(hits)} hit(s) = "
+          f"{len(paths) * len(hits)} complex(es)")
+
+    rows, listing = [], []
+    for design, pdb in sorted(paths.items()):
+        try:
+            atoms = _sf.read_pdb_atoms(Path(pdb))
+            mc, tc = _sf.pick_chains(atoms, a.macrocycle_chain, a.target_chain)
+            tca = residue_ca(atoms, tc)
+            macro = [x for x in atoms if x[0] == mc]
+        except Exception as e:                                    # noqa: BLE001
+            rows.append({"design": design, "hit": "", "hit_tm": "", "n_pairs": "",
+                         "fit_rmsd": "", "complex": "", "error": str(e)[:200]})
+            continue
+        for name, (hatoms, hchain, hca, pairs, tm) in loaded.items():
+            tag = f"{design}__{name}"
+            row = {"design": design, "hit": name, "hit_tm": f"{tm:.3f}",
+                   "n_pairs": "", "fit_rmsd": "", "complex": "", "error": ""}
+            P = [tca[q][1] for q, t in pairs if q in tca and t in hca]
+            Q = [hca[t][1] for q, t in pairs if q in tca and t in hca]
+            row["n_pairs"] = len(P)
+            if len(P) < 3:
+                row["error"] = f"only {len(P)} usable CA pair(s)"
+                rows.append(row)
+                continue
+            R, tvec, rms = kabsch(np.asarray(P), np.asarray(Q))
+            row["fit_rmsd"] = f"{rms:.2f}"
+            if rms > a.max_fit_rmsd:
+                row["error"] = f"CA fit {rms:.2f} A > --max-fit-rmsd"
+                rows.append(row)
+                continue
+            dest = out / "complexes" / f"{tag}.pdb"
+            write_complex(dest, hatoms, hchain, macro, R, tvec)
+            row["complex"] = str(dest)
+            listing.append((tag, str(dest)))
+            rows.append(row)
+
+    with open(out / "graft_report.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=REPORT, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    (out / "hits.tsv").write_text("".join(f"{t}\t{p}\n" for t, p in listing))
+    with open(out / "designs.csv", "w", newline="") as fh:
+        fh.write("design\n")
+        fh.writelines(f"{t}\n" for t, _p in listing)
+
+    ok = [r for r in rows if r["complex"]]
+    bad = [r for r in rows if r["error"]]
+    print(f"\nbuilt {len(ok)} complex(es), {len(bad)} refused")
+    for r in bad[:5]:
+        print(f"  [WARN] {r['design']} / {r['hit'] or '-'}: {r['error']}")
+    if ok:
+        rms = sorted(float(r["fit_rmsd"]) for r in ok)
+        print(f"CA superposition RMSD: min {rms[0]:.2f}  "
+              f"median {rms[len(rms)//2]:.2f}  max {rms[-1]:.2f} A")
+    print(f"\n-> {out}/hits.tsv, {out}/designs.csv, {out}/graft_report.csv")
+    print("\nNext, score them with step 7 exactly as you scored the target:\n")
+    print(f"  python {SCRIPT_DIR}/07_generate_rosetta_pipeline.py \\\n"
+          f"    --cboltz-out {out} \\\n"
+          f"    --designs-csv {out}/designs.csv \\\n"
+          f"    --out-dir {out}/rosetta \\\n"
+          f"    --rosetta-sif <rosetta.sif> --engine pyrosetta\n")
+
+
+if __name__ == "__main__":
+    main()

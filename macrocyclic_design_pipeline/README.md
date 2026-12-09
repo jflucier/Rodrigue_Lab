@@ -54,6 +54,8 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
 | 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
 | 8c | `08c_epitope_conservation.py` | Worker: per design, how much of its epitope is conserved in each step-8 hit |
+| 8d | `08d_build_counter_complexes.py` | Grafts each design's macrocycle onto the paralogs, via the step-8 alignment |
+| 8e | `08e_counter_screen_gap.py` | `ddG(paralog) − ddG(target)` per design, with the distribution |
 
 ### Scripts you don't call directly
 
@@ -446,8 +448,18 @@ job queue and fail.
 
 | output | contents |
 |---|---|
-| `epitope_conservation.csv` | one row per (design, hit): `n_epitope`, `n_identical`, `pct_identical`, and the actual substitutions, e.g. `L213>M;R263>K` |
-| `epitope_conservation_by_design.csv` | one row per design: its worst hit and that hit's identity |
+| `epitope_conservation.csv` | one row per (design, hit): `n_epitope`, `n_identical`, `pct_identical`, `wpct_identical`, `n_contacts`, and the actual substitutions, e.g. `L213>M;R263>K` |
+| `epitope_conservation_by_design.csv` | one row per design: its worst hit, `worst_pct_identical` and `worst_wpct_identical` |
+
+**Rank on `wpct_identical`, not `pct_identical`.** Residue counting gives a
+glancing contact the same weight as a deeply buried one, so the unweighted
+fraction tracks epitope *size*: in the Mcl1 run every design engaged exactly
+7 conserved positions, making `pct_identical` almost exactly `7 / n_epitope`.
+The weighted version divides each residue's contribution by how many close
+heavy-atom pairs it actually makes, so it measures where the design sits rather
+than how wide it spreads. Residue numbers in `conserved_res` / `substituted_res`
+are PDB numbering, not positions in the chain — the target is usually trimmed,
+so the two differ.
 
 `--identity-cutoff` (default 0.5) sets what counts as flagged. Hits below
 `--tm-cutoff` are ignored, and `--exclude` takes the target's own accession —
@@ -458,15 +470,71 @@ added to step 8 on 2026-12-08. An older search has 7 columns and the script
 says so; re-run step 8, it takes seconds.
 
 Conservation is a prioritisation signal, not a verdict — a shared groove makes
-binding plausible, not certain. To confirm a flagged pair:
+binding plausible, not certain. Tier 2 below measures it.
 
-1. Run steps 4/5 on that design × that hit (200 designs × 8 hits = 1,600
-   predictions, a fraction of one step-4 round).
-2. Run step 7 ddG on the resulting complexes.
-3. Rank on the **gap**, `ddG(target) − ddG(best hit)`, not on absolute ddG.
-   A design at −60/−58 is worse than one at −50/−20.
+#### 8d/8e. Counter-screen (tier 2): ddG on the paralogs
 
-Steps 1–3 of that confirmation are not yet wired up as a script.
+The specificity work is a three-tier funnel, each tier an order of magnitude
+more expensive and an order of magnitude smaller:
+
+| tier | what | cost | scope |
+|---|---|---|---|
+| 1 | 8c burial-weighted conservation | free | every design |
+| 2 | **8d graft + step 7 + 8e gap** | CPU minutes | the selection × top 2–3 paralogs |
+| 3 | full AfCycDesign/CyclicBoltz co-folding | GPU hours | the few dozen finalists |
+
+Tier 2 needs **no structure prediction**. Step 8 already aligned the target to
+each paralog residue by residue; those matched CA pairs give a Kabsch transform,
+and applying it to the macrocycle lands the design on the paralog in its bound
+orientation. The result is an ordinary two-chain complex, which step 7 scores
+with the code you already validated on the target.
+
+```bash
+# 1. graft
+python ${PIPE}/08d_build_counter_complexes.py \
+  --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --foldseek-hits ${OUT}/08_specificity/Mcl1_human_target/foldseek_hits.tsv \
+  --proteome-dir  ${OUT}/genome/human_UP000005640 \
+  --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
+  --out-dir       ${OUT}/08_counter/Mcl1 \
+  --exclude Q07820 --top-hits 3
+
+# 2. score them with step 7, unchanged
+python ${PIPE}/07_generate_rosetta_pipeline.py \
+  --cboltz-out  ${OUT}/08_counter/Mcl1 \
+  --designs-csv ${OUT}/08_counter/Mcl1/designs.csv \
+  --out-dir     ${OUT}/08_counter/Mcl1/rosetta \
+  --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif --engine pyrosetta
+bash ${OUT}/08_counter/Mcl1/rosetta/submit_rosetta.sh
+
+# 3. the gap
+python ${PIPE}/08e_counter_screen_gap.py \
+  --target-csv  ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
+  --counter-csv ${OUT}/08_counter/Mcl1/rosetta/rosetta_metrics.csv \
+  --out-dir     ${OUT}/08_counter/Mcl1
+```
+
+`gap = ddG(paralog) − ddG(target)`. ddG is negative for favourable binding, so a
+large positive gap is good: the design prefers the target. Near zero means it
+cannot tell them apart; negative means it prefers the paralog. 8e prints an
+ASCII histogram — **read it before choosing a cutoff.** A bimodal split invites
+a threshold; a smooth continuum means rank and take a top fraction instead of
+inventing one.
+
+8d writes `graft_report.csv` with the CA superposition RMSD per (design,
+paralog) and refuses any graft worse than `--max-fit-rmsd` (default 5 Å), since
+a bad superposition makes the pose meaningless. At TM 0.85 expect sub-ångström
+fits; anything large means the alignment, not the design, is the problem.
+
+**The approximation:** the macrocycle keeps the pose it adopted on the target,
+and only step 7's FastRelax moves anything. That is standard cross-docking
+practice and it is a *ranking*, not a verdict — it cannot find a paralog that
+binds the same macrocycle in a different mode. Designs in the middle of the
+distribution are the ones that deserve tier 3; designs at the extremes rarely
+change their verdict.
+
+Needs numpy (for the Kabsch fit), so run 08d inside the Rosetta image if your
+login node lacks it.
 
 ### Wall-time reporting (any stage)
 

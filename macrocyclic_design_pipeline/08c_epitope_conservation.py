@@ -55,10 +55,11 @@ _sf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_sf)
 
 COLS = ["design", "hit", "hit_tm", "n_epitope", "n_aligned", "n_identical",
-        "pct_identical", "pct_aligned", "conserved_res", "substituted_res",
-        "flagged", "error"]
-BY_DESIGN = ["design", "n_epitope", "n_hits_checked", "worst_hit", "worst_tm",
-             "worst_pct_identical", "flagged", "error"]
+        "pct_identical", "wpct_identical", "pct_aligned", "n_contacts",
+        "conserved_res", "substituted_res", "flagged", "error"]
+BY_DESIGN = ["design", "n_epitope", "n_contacts", "n_hits_checked", "worst_hit",
+             "worst_tm", "worst_pct_identical", "worst_wpct_identical",
+             "flagged", "error"]
 
 
 def parse_alignment(qaln, taln, qstart, tstart):
@@ -108,10 +109,13 @@ def load_hits(path: Path, tm_metric, tm_cutoff, exclude, max_hits):
 
 
 def epitope_positions(pdb: Path, cutoff, macro=None, targ=None):
-    """(1-based positions in the target chain's residue order, residue count).
+    """([(query position, PDB residue number)], target chain length).
 
     The step-8 target query is the whole target chain written in file order,
-    so the Nth residue of that chain is query position N.
+    so the Nth residue of that chain is query position N -- that is what the
+    Foldseek alignment is indexed by. The PDB number is carried alongside
+    because it is the one that means something to a reader: the target is
+    usually trimmed (00_preprocess_pdb.py --target_pos), so the two differ.
     """
     atoms = _sf.read_pdb_atoms(pdb)
     mc, tc = _sf.pick_chains(atoms, macro, targ)
@@ -124,6 +128,9 @@ def epitope_positions(pdb: Path, cutoff, macro=None, targ=None):
 
     binder = [a[3] for a in atoms if a[0] == mc]
     c2 = cutoff * cutoff
+
+    # Pass 1: which target residues touch the macrocycle at all. Early-exit on
+    # the first close atom pair, so this stays O(atoms) in practice.
     contacts = set()
     for chain, res, _name, (x, y, z), _raw in atoms:
         if chain != tc or res in contacts:
@@ -132,7 +139,24 @@ def epitope_positions(pdb: Path, cutoff, macro=None, targ=None):
             if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
                 contacts.add(res)
                 break
-    return sorted(index[r] for r in contacts), len(order)
+
+    # Pass 2: how hard each of them touches, as a count of close heavy-atom
+    # pairs. Counting residues alone gives a marginal glancing contact the same
+    # say as a deeply buried one, which makes the conservation fraction track
+    # epitope SIZE rather than where the design actually sits. Restricted to the
+    # contact residues found above, so the extra work is small.
+    weight = {}
+    for chain, res, _name, (x, y, z), _raw in atoms:
+        if chain != tc or res not in contacts:
+            continue
+        n = 0
+        for (bx, by, bz) in binder:
+            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
+                n += 1
+        if n:
+            weight[res] = weight.get(res, 0) + n
+    return (sorted(((index[r], r.strip(), weight.get(r, 1)) for r in contacts)),
+            len(order))
 
 
 def main():
@@ -220,32 +244,42 @@ def main():
                               **{c: "" for c in BY_DESIGN
                                  if c not in ("design", "error")}})
             continue
+        pdbnum = {q: r for q, r, _w in pos}
+        wt = {q: w for q, _r, w in pos}
+        qpos = [q for q, _r, _w in pos]
+        wtot = sum(wt.values())
         worst = None
         for name, (tm, _p) in hits:
             pairs = alns[name]
-            aligned = [q for q in pos if q in pairs]
+            aligned = [q for q in qpos if q in pairs]
             ident = [q for q in aligned if pairs[q][0] == pairs[q][1]]
-            pct = len(ident) / len(pos) if pos else 0.0
-            flagged = pct >= a.identity_cutoff
+            pct = len(ident) / len(qpos) if qpos else 0.0
+            wpct = (sum(wt[q] for q in ident) / wtot) if wtot else 0.0
+            flagged = wpct >= a.identity_cutoff
             rows.append({
                 "design": design, "hit": name, "hit_tm": f"{tm:.3f}",
-                "n_epitope": len(pos), "n_aligned": len(aligned),
+                "n_epitope": len(qpos), "n_aligned": len(aligned),
                 "n_identical": len(ident),
                 "pct_identical": f"{pct:.3f}",
-                "pct_aligned": f"{len(aligned) / len(pos):.3f}" if pos else "",
-                "conserved_res": ";".join(f"{pairs[q][0]}{q}" for q in ident),
+                "wpct_identical": f"{wpct:.3f}",
+                "pct_aligned": f"{len(aligned) / len(qpos):.3f}" if qpos else "",
+                "n_contacts": wtot,
+                "conserved_res": ";".join(
+                    f"{pairs[q][0]}{pdbnum[q]}" for q in ident),
                 "substituted_res": ";".join(
-                    f"{pairs[q][0]}{q}>{pairs[q][1]}" for q in aligned
+                    f"{pairs[q][0]}{pdbnum[q]}>{pairs[q][1]}" for q in aligned
                     if pairs[q][0] != pairs[q][1]),
                 "flagged": str(flagged), "error": "",
             })
-            if worst is None or pct > worst[2]:
-                worst = (name, tm, pct)
+            if worst is None or wpct > worst[3]:
+                worst = (name, tm, pct, wpct)
         by_design.append({
-            "design": design, "n_epitope": len(pos), "n_hits_checked": len(hits),
+            "design": design, "n_epitope": len(qpos), "n_contacts": wtot,
+            "n_hits_checked": len(hits),
             "worst_hit": worst[0], "worst_tm": f"{worst[1]:.3f}",
             "worst_pct_identical": f"{worst[2]:.3f}",
-            "flagged": str(worst[2] >= a.identity_cutoff), "error": "",
+            "worst_wpct_identical": f"{worst[3]:.3f}",
+            "flagged": str(worst[3] >= a.identity_cutoff), "error": "",
         })
 
     with open(out / "epitope_conservation.csv", "w", newline="") as fh:
@@ -259,12 +293,21 @@ def main():
 
     ok = [r for r in by_design if not r["error"]]
     flagged = [r for r in ok if r["flagged"] == "True"]
-    print(f"\n{len(flagged)}/{len(ok)} design(s) flagged: epitope >= "
-          f"{a.identity_cutoff:.0%} identical in at least one proteome hit")
+    print(f"\n{len(flagged)}/{len(ok)} design(s) flagged: burial-weighted epitope "
+          f">= {a.identity_cutoff:.0%} identical in at least one proteome hit")
     if ok:
-        pcts = sorted(float(r["worst_pct_identical"]) for r in ok)
-        print(f"worst-hit epitope identity: min {pcts[0]:.3f}  "
-              f"median {pcts[len(pcts)//2]:.3f}  max {pcts[-1]:.3f}")
+        for key, label in (("worst_wpct_identical", "weighted (rank on this)"),
+                           ("worst_pct_identical", "unweighted")):
+            v = sorted(float(r[key]) for r in ok)
+            print(f"worst-hit identity, {label:<24}: min {v[0]:.3f}  "
+                  f"median {v[len(v)//2]:.3f}  max {v[-1]:.3f}")
+        cpr = [int(r["n_contacts"]) / int(r["n_epitope"]) for r in ok
+               if int(r["n_epitope"])]
+        mean_cpr = sum(cpr) / len(cpr) if cpr else 0.0
+        if mean_cpr < 1.5:
+            print(f"[WARN] only {mean_cpr:.1f} atom-pair contacts per epitope "
+                  f"residue. These models look backbone-only, so the weighting "
+                  f"has nothing to weigh and wpct_identical ~ pct_identical.")
     per_hit = {}
     for r in rows:
         if r["flagged"] == "True":
