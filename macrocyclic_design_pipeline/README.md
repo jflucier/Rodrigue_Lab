@@ -480,8 +480,14 @@ more expensive and an order of magnitude smaller:
 | tier | what | cost | scope |
 |---|---|---|---|
 | 1 | 8c burial-weighted conservation | free | every design |
-| 2 | **8d graft + step 7 + 8e gap** | CPU minutes | the selection × top 2–3 paralogs |
+| 2 | **8d graft + step 7 + 8e gap** | ~8 core-h per paralog per 5,606 designs | every design × every paralog |
 | 3 | full AfCycDesign/CyclicBoltz co-folding | GPU hours | the few dozen finalists |
+
+**Steps 7 and 8 annotate; they do not filter.** Every design that reaches them
+gets a ddG, a SAP, a CMS, a conservation fraction and a selectivity gap. The
+ranking and cutoffs belong to the final clustering stage, which can then be
+re-run with different weights without recomputing any of this. `07b --select`
+exists for exploring the distributions, not as a gate in the pipeline.
 
 Tier 2 needs **no structure prediction**. Step 8 already aligned the target to
 each paralog residue by residue; those matched CA pairs give a Kabsch transform,
@@ -495,9 +501,9 @@ python ${PIPE}/08d_build_counter_complexes.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1_human_target/foldseek_hits.tsv \
   --proteome-dir  ${OUT}/genome/human_UP000005640 \
-  --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
+  --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
   --out-dir       ${OUT}/08_counter/Mcl1 \
-  --exclude Q07820 --top-hits 3
+  --exclude Q07820                     # all 12 hits above TM 0.5 by default
 
 # 2. score them with step 7, unchanged
 python ${PIPE}/07_generate_rosetta_pipeline.py \

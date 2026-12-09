@@ -14,7 +14,13 @@ step 7 already knows how to score.
 
     08d  -> grafted complexes + hits.tsv + designs.csv
     07   -> ddG / SAP / CMS on them, unmodified
-    08e  -> ddG(target) - ddG(paralog) per design
+    08e  -> ddG(paralog) - ddG(target) per design
+
+THIS STAGE ANNOTATES, IT DOES NOT FILTER. Run it over every design that step 7
+scored, so the final ranking stage has a specificity number for all of them and
+can be re-ranked without recomputing. Cost is linear in designs x hits: ~5 s per
+complex, so 5,606 designs x 3 paralogs is about 23 core-hours, well under an
+hour of wall time at --workers 55.
 
 WHAT THIS IS AND IS NOT. The macrocycle keeps the pose it adopted on the
 target; only step 7's FastRelax lets anything move. That is the standard
@@ -131,11 +137,20 @@ def main():
     ap.add_argument("--proteome-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--designs-csv", default=None,
-                    help="restrict to these designs; normally rosetta_selection.csv. "
-                         "Without it every design in --hits-tsv is grafted, which "
-                         "is rarely what you want at tier 2.")
-    ap.add_argument("--top-hits", type=int, default=3,
-                    help="how many proteome hits to graft onto, best TM first")
+                    help="which designs to graft, from this file's 'design' "
+                         "column. Point it at the step-7 rosetta_metrics.csv to "
+                         "annotate exactly the designs that have a target ddG to "
+                         "compare against. Omit it to take every design in "
+                         "--hits-tsv. A selection file works too, but this stage "
+                         "annotates -- it does not filter.")
+    ap.add_argument("--top-hits", type=int, default=0,
+                    help="how many proteome hits to graft onto, best TM first. "
+                         "0 (the default) = every hit above --tm-cutoff, which is "
+                         "what an annotation stage should do: TM ranks fold "
+                         "similarity, not groove similarity, so the paralog a "
+                         "given design cross-reacts with is not necessarily the "
+                         "top-TM one. Set a number only to cap the cost, which is "
+                         "linear in n_designs x n_hits at ~5 s per complex.")
     ap.add_argument("--tm-cutoff", type=float, default=0.5)
     ap.add_argument("--tm-metric", choices=("query", "target", "aln"), default="query")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
@@ -147,12 +162,33 @@ def main():
     ap.add_argument("--target-chain", default=None)
     a = ap.parse_args()
 
+    # Check every input before doing any work: loading the proteome structures
+    # takes a while, and failing after it with a traceback is unhelpful.
+    for flag, val, kind in (("--hits-tsv", a.hits_tsv, "file"),
+                            ("--foldseek-hits", a.foldseek_hits, "file"),
+                            ("--designs-csv", a.designs_csv, "file"),
+                            ("--proteome-dir", a.proteome_dir, "dir")):
+        if val is None:
+            continue
+        pth = Path(val)
+        if (kind == "file" and not pth.is_file()) or \
+           (kind == "dir" and not pth.is_dir()):
+            extra = ""
+            if flag == "--designs-csv":
+                extra = ("\n        Any CSV with a 'design' column will do. To "
+                         "annotate every design that\n        step 7 scored, point "
+                         "this at its output:\n"
+                         "          --designs-csv <07 out-dir>/rosetta_metrics.csv\n"
+                         "        Or omit --designs-csv to graft every design in "
+                         "--hits-tsv.")
+            sys.exit(f"[FATAL] {flag}: no such {kind}: {pth}{extra}")
+
     out = Path(a.out_dir).resolve()
     (out / "complexes").mkdir(parents=True, exist_ok=True)
     prot = Path(a.proteome_dir).resolve()
 
     hits = _cons.load_hits(Path(a.foldseek_hits), a.tm_metric, a.tm_cutoff,
-                           a.exclude, a.top_hits)
+                           a.exclude, a.top_hits or 0)
     if not hits:
         sys.exit(f"[FATAL] no proteome hit at {a.tm_metric}-TM >= {a.tm_cutoff}. "
                  f"Nothing to counter-screen -- which is the good outcome.")
@@ -186,8 +222,13 @@ def main():
         paths = {d: p for d, p in paths.items() if d in keep}
     if not paths:
         sys.exit("[FATAL] no designs selected")
-    print(f"[*] {len(paths)} design(s) x {len(hits)} hit(s) = "
-          f"{len(paths) * len(hits)} complex(es)")
+    n_cplx = len(paths) * len(hits)
+    core_h = n_cplx * 5.0 / 3600.0
+    print(f"[*] {len(paths)} design(s) x {len(hits)} hit(s) = {n_cplx} complex(es)"
+          f"  (~{core_h:.0f} core-h in step 7 at ~5 s each)")
+    if n_cplx > 50_000:
+        print(f"[WARN] {n_cplx} complexes is a lot. --top-hits N caps the paralog "
+              f"count (best TM first) if that is more than you want to score.")
 
     rows, listing = [], []
     for design, pdb in sorted(paths.items()):
