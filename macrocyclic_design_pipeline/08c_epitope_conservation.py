@@ -25,8 +25,8 @@ Run after 08_generate_specificity_pipeline.py --query target:
 
     python 08c_epitope_conservation.py \\
       --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \\
-      --foldseek-hits ${OUT}/08_specificity/Mcl1/foldseek_hits.tsv \\
-      --out-dir       ${OUT}/08_specificity/Mcl1 \\
+      --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \\
+      --out-dir       ${OUT}/08_specificity/Mcl1/target \\
       --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \\
       --exclude Q07820
 

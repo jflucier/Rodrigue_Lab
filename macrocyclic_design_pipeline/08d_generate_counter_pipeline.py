@@ -94,6 +94,42 @@ sbatch "__SLURM__"
 """
 
 
+
+def apply_layout(out_dir: str, leaf: str, disabled: bool):
+    """Put results under <out-dir>/<leaf> unless they already are.
+
+    Step 8 writes everything under one root per target:
+        08_specificity/<target>/target    the Foldseek search (+ 8c)
+        08_specificity/<target>/counter   the grafts and their scoring
+    so --out-dir names the target, not the stage. Passing the full path
+    (.../Mcl1/target) works too, and --no-subdir opts out entirely.
+    """
+    from pathlib import Path as _P
+    p = _P(out_dir)
+    if disabled or p.name == leaf:
+        return str(p)
+    return str(p / leaf)
+
+
+# Small enough to duplicate rather than import from the worker: importing that
+# module pulls in numpy, which the login node need not have.
+def env_short(path, env=("PIPE", "OUT", "SCRATCH", "HOME")):
+    """Rewrite an absolute path back through whichever env var covers it.
+
+    The generator resolves everything to absolute paths, which makes the
+    commands it prints unreadable and un-pasteable into a runbook. If $PIPE or
+    $OUT is set and covers the path, print that instead. Longest prefix wins.
+    """
+    import os
+    p = str(path)
+    best = ""
+    name = None
+    for key in env:
+        v = os.environ.get(key, "").rstrip("/")
+        if v and (p == v or p.startswith(v + "/")) and len(v) > len(best):
+            best, name = v, key
+    return f"${{{name}}}{p[len(best):]}" if name else p
+
 def fill(t, m):
     for k, v in m.items():
         t = t.replace(f"__{k}__", str(v))
@@ -106,7 +142,13 @@ def main():
     ap.add_argument("--hits-tsv", required=True)
     ap.add_argument("--foldseek-hits", required=True)
     ap.add_argument("--proteome-dir", required=True)
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--out-dir", required=True,
+                    help="the target's root, e.g. <out>/08_specificity/Mcl1. "
+                         "Results go in its counter/ subdirectory; pass the full "
+                         "path or --no-subdir to override.")
+    ap.add_argument("--no-subdir", action="store_true",
+                    help="write straight into --out-dir, without the counter/ "
+                         "subdirectory")
     ap.add_argument("--designs-csv", default=None)
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR")
     ap.add_argument("--top-hits", type=int, default=0)
@@ -126,6 +168,7 @@ def main():
     ap.add_argument("--time", default="02:00:00")
     ap.add_argument("--submit", action="store_true")
     a = ap.parse_args()
+    a.out_dir = apply_layout(a.out_dir, "counter", a.no_subdir)
 
     if a.workers < 1:
         sys.exit("--workers must be >= 1")
@@ -190,13 +233,36 @@ def main():
     if not a.exclude:
         print("[WARN] no --exclude: the target's own entry will be grafted onto "
               "itself.")
-    print(f"Launch              : bash {sp}")
-    print(f"Then                : python {SCRIPT_DIR}/07_generate_rosetta_pipeline.py \\")
-    print(f"                        --cboltz-out {out} \\")
-    print(f"                        --designs-csv {out}/designs.csv \\")
-    print(f"                        --out-dir {out}/rosetta \\")
-    print(f"                        --rosetta-sif <rosetta.sif> --engine pyrosetta \\")
-    print(f"                        --chunk-size 1000")
+    # Write the rest of the chain out as a runnable script, with the paths
+    # folded back through $PIPE / $OUT so it reads like the runbook.
+    rosetta_gen = SCRIPT_DIR / "07_generate_rosetta_pipeline.py"
+    merge = SCRIPT_DIR / "07b_merge_rosetta_csvs.py"
+    gap = SCRIPT_DIR / "08e_counter_screen_gap.py"
+    missing = [f.name for f in (rosetta_gen, merge, gap) if not f.is_file()]
+    E, O = env_short, out
+    # --designs-csv is normally step 7's own output on the target, which is
+    # exactly what 08e needs as --target-csv.
+    tgt_csv = (E(Path(a.designs_csv).resolve())
+               if a.designs_csv and Path(a.designs_csv).name == "rosetta_metrics.csv"
+               else "<07 out-dir>/rosetta_metrics.csv")
+    sif = E(Path(a.sif).resolve()) if a.sif else \
+        E(SCRIPT_DIR / "containers" / "rosetta_pyrosetta.sif")
+    print(f"Launch              : bash {E(sp)}")
+    if missing:
+        print(f"[WARN] not found next to this script: {', '.join(missing)}")
+    print("Then                :")
+    print(f"  python {E(rosetta_gen)} \\")
+    print(f"    --cboltz-out  {E(O)} \\")
+    print(f"    --designs-csv {E(O)}/designs.csv \\")
+    print(f"    --out-dir     {E(O)}/rosetta \\")
+    print(f"    --rosetta-sif {sif} \\")
+    print(f"    --engine pyrosetta --chunk-size 2000 --workers 55")
+    print(f"  bash {E(O)}/rosetta/submit_rosetta.sh")
+    print(f"  python {E(merge)} {E(O)}/rosetta")
+    print(f"  python {E(gap)} \\")
+    print(f"    --target-csv  {tgt_csv} \\")
+    print(f"    --counter-csv {E(O)}/rosetta/rosetta_metrics.csv \\")
+    print(f"    --out-dir     {E(O)}")
     print("=" * 70)
     if a.submit:
         subprocess.run(["bash", str(sp)], check=True)

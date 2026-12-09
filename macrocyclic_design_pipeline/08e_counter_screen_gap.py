@@ -26,8 +26,8 @@ threshold.
 
     python 08e_counter_screen_gap.py \\
       --target-csv  ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \\
-      --counter-csv ${OUT}/08_counter/Mcl1/rosetta/rosetta_metrics.csv \\
-      --out-dir     ${OUT}/08_counter/Mcl1
+      --counter-csv ${OUT}/08_specificity/Mcl1/counter/rosetta/rosetta_metrics.csv \\
+      --out-dir     ${OUT}/08_specificity/Mcl1/counter
 """
 import argparse
 import csv

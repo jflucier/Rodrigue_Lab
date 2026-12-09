@@ -50,6 +50,7 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 6c | `06c_compare_chai_arms.py` | Paired comparison of two Chai control runs |
 | 7 | `07_generate_rosetta_pipeline.py` | Rosetta ddG / SAP / CMS on the hit list (Methods 2.4) |
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
+| 8 | `08_resolve_accession.py` | Gene name → UniProt accession, read from the proteome's own DBREF lines |
 | 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
 | 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
 | 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
@@ -325,6 +326,24 @@ values in the hundreds against a `< 35` cutoff.
 
 ### 8. Specificity gate (Foldseek vs the host proteome)
 
+Everything step 8 produces lives under one root, one subdirectory per target.
+**Pass `--out-dir <out>/08_specificity/<target>` and the generators add the
+`target/` or `counter/` leaf themselves** — passing the full path works too, and
+`--no-subdir` opts out:
+
+```
+08_specificity/<target>/
+    target/     the Foldseek search: specificity.csv, foldseek_hits.tsv,
+                queries/, logs/, params.json
+                ... and 8c's epitope_conservation*.csv, which reads them
+    counter/    8d's complexes/, hits.tsv, designs.csv, graft_report.csv
+                counter/rosetta/   step 7 on those complexes
+                counter_screen_gap.csv   from 8e
+```
+
+The Foldseek DB itself is NOT here: it is cached beside the proteome
+(`<proteome-dir>/foldseek`) and shared by every target searched against it.
+
 **This is a campaign-level gate, not a per-design filter.** It asks one
 question — *does the target have close structural relatives in the organism
 the designs will be used in?* — and the answer applies to every design in the
@@ -333,14 +352,18 @@ campaign, because every design binds the same epitope on the same target.
 ```bash
 # proteome: AlphaFold DB bulk download, e.g.
 #   https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/UP000000625_83333_ECOLI_v6.tar
+# the target's own accession, read from the proteome's DBREF lines
+X=$(python ${PIPE}/08_resolve_accession.py \
+      --proteome-dir ${OUT}/genome/human_UP000005640 --name Mcl1)
+
 python ${PIPE}/08_generate_specificity_pipeline.py \
   --hits-tsv ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --proteome-dir ${OUT}/genome/ecoli_UP000000625 \
   --out-dir ${OUT}/08_specificity/Mcl1 \
   --sif ${PIPE}/containers/foldseek_gh200.sif \
   --exclude Q07820                      # the target's own accession
-bash ${OUT}/08_specificity/Mcl1/submit_specificity.sh
-cat ${OUT}/08_specificity/Mcl1/specificity.csv
+bash ${OUT}/08_specificity/Mcl1/target/submit_specificity.sh
+cat ${OUT}/08_specificity/Mcl1/target/specificity.csv
 ```
 
 `--exclude` takes the target's own accession and nothing else. **Do not exclude
@@ -433,11 +456,11 @@ identity in the hit.
 ```bash
 python ${PIPE}/08c_generate_conservation_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
-  --foldseek-hits ${OUT}/08_specificity/Mcl1/foldseek_hits.tsv \
-  --out-dir       ${OUT}/08_specificity/Mcl1 \
+  --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \
+  --out-dir       ${OUT}/08_specificity/Mcl1/target \
   --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
   --exclude Q07820
-bash ${OUT}/08_specificity/Mcl1/submit_conservation.sh
+bash ${OUT}/08_specificity/Mcl1/target/submit_conservation.sh
 ```
 
 One CPU core, no GPU, no container needed (the worker and the step-8 module it
@@ -501,27 +524,31 @@ with the code you already validated on the target.
 #            08d_build_counter_complexes.py directly for a small set)
 python ${PIPE}/08d_generate_counter_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
-  --foldseek-hits ${OUT}/08_specificity/Mcl1_human_target/foldseek_hits.tsv \
+  --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \
   --proteome-dir  ${OUT}/genome/human_UP000005640 \
   --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
-  --out-dir       ${OUT}/08_counter/Mcl1 \
-  --exclude Q07820 --workers 8         # all 12 hits above TM 0.5 by default
-bash ${OUT}/08_counter/Mcl1/submit_graft.sh
+  --out-dir       ${OUT}/08_specificity/Mcl1 \
+  --exclude Q07820 --workers 8
+bash ${OUT}/08_specificity/Mcl1/counter/submit_graft.sh
 
-# 2. score them with step 7, unchanged
+# 2. score the grafts with step 7, unmodified (08d prints this command,
+#    with $PIPE/$OUT folded back in, when it runs)
 python ${PIPE}/07_generate_rosetta_pipeline.py \
-  --cboltz-out  ${OUT}/08_counter/Mcl1 \
-  --designs-csv ${OUT}/08_counter/Mcl1/designs.csv \
-  --out-dir     ${OUT}/08_counter/Mcl1/rosetta \
-  --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif --engine pyrosetta \
-  --chunk-size 1000
-bash ${OUT}/08_counter/Mcl1/rosetta/submit_rosetta.sh
+  --cboltz-out  ${OUT}/08_specificity/Mcl1/counter \
+  --designs-csv ${OUT}/08_specificity/Mcl1/counter/designs.csv \
+  --out-dir     ${OUT}/08_specificity/Mcl1/counter/rosetta \
+  --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif \
+  --engine pyrosetta --chunk-size 2000 --workers 55 --queue 'gh-bio,gh-preempt-low'
+bash ${OUT}/08_specificity/Mcl1/counter/rosetta/submit_rosetta.sh
 
-# 3. the gap
+# 3. merge: the array writes logs/rosetta_task*.csv, 07b makes rosetta_metrics.csv
+python ${PIPE}/07b_merge_rosetta_csvs.py ${OUT}/08_specificity/Mcl1/counter/rosetta
+
+# 4. the gap, and its distribution
 python ${PIPE}/08e_counter_screen_gap.py \
   --target-csv  ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
-  --counter-csv ${OUT}/08_counter/Mcl1/rosetta/rosetta_metrics.csv \
-  --out-dir     ${OUT}/08_counter/Mcl1
+  --counter-csv ${OUT}/08_specificity/Mcl1/counter/rosetta/rosetta_metrics.csv \
+  --out-dir     ${OUT}/08_specificity/Mcl1/counter
 ```
 
 `gap = ddG(paralog) − ddG(target)`. ddG is negative for favourable binding, so a
@@ -571,6 +598,43 @@ RMSD and `hit_res_kept`/`hit_res_total` per (design, paralog), and refuses any
 graft worse than `--max-fit-rmsd` (default 5 Å). The RMSD is over the fitted
 subset, so epitope-mode values are small by construction — judge the result by
 the ddG distribution, not by this number.
+
+#### Result on the Mcl1 control (human proteome, 5,606 designs × 12 hits)
+
+67,272 complexes, 0 errors, 97.6 core-hours (~5 s each).
+
+| | ddG median | q1 | min |
+|---|---|---|---|
+| on the target (step 7) | **−47.15** | −50.69 | −71.01 |
+| on the worst paralog (8e) | **−26.07** | −29.10 | −43.28 |
+
+| gap (paralog − target) | value |
+|---|---|
+| min / median / max | 4.15 / **20.90** / 47.50 |
+| designs with gap ≤ 0 | **0 / 5,606** |
+| designs binding ≥ 1 paralog at ddG < −20 | **5,210 / 5,606 (93%)** |
+| (design, paralog) pairs below −20 | 13,770 / 67,272 (20%) |
+
+Four things this establishes:
+
+1. **No cutoff is defensible.** The gap distribution is a smooth, slightly
+   right-skewed unimodal curve with no valley — 15 designs below 7, a peak of
+   1,228 at 19.6–22.7, a tail of 6 above 44. Any threshold would be arbitrary.
+   Use the gap as a **ranking** column in the final stage, not as a gate.
+2. **Selectivity is relative, not absolute.** No design prefers a paralog, but
+   93% bind at least one at ddG < −20 against −47 on target. "0 designs flagged"
+   would overstate this considerably.
+3. **The method sorts real paralogs from architectural coincidences on its
+   own.** Of the 12 Foldseek hits, the large non-Bcl-2 proteins are the worst
+   case for almost nobody — SEC31A (O94979) and O95104 for 4 designs each, and
+   BCL2A1, Bcl-w and Q8NEK8 for none. Nothing told the pipeline which hits were
+   genuine; ddG did it.
+4. **The liability is BCL2, not Bcl-xL.** P10415 is the worst case for 2,119
+   designs against Bcl-xL's 481, with BCL2L13 (1,191) and BCL2L10 (1,168) next.
+   So the gap is a genuine multi-paralog score rather than a disguised Bcl-xL
+   metric — which is not what the Mcl1 selectivity literature would predict.
+
+Measured 2026-12-09.
 
 **The approximation:** the macrocycle keeps the pose it adopted on the target,
 and only step 7's FastRelax moves anything. That is standard cross-docking

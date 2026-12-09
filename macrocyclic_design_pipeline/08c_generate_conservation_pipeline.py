@@ -61,6 +61,22 @@ sbatch "__SLURM__"
 """
 
 
+
+def apply_layout(out_dir: str, leaf: str, disabled: bool):
+    """Put results under <out-dir>/<leaf> unless they already are.
+
+    Step 8 writes everything under one root per target:
+        08_specificity/<target>/target    the Foldseek search (+ 8c)
+        08_specificity/<target>/counter   the grafts and their scoring
+    so --out-dir names the target, not the stage. Passing the full path
+    (.../Mcl1/target) works too, and --no-subdir opts out entirely.
+    """
+    from pathlib import Path as _P
+    p = _P(out_dir)
+    if disabled or p.name == leaf:
+        return str(p)
+    return str(p / leaf)
+
 def fill(t, m):
     for k, v in m.items():
         t = t.replace(f"__{k}__", str(v))
@@ -73,7 +89,13 @@ def main():
     ap.add_argument("--hits-tsv", required=True)
     ap.add_argument("--foldseek-hits", required=True,
                     help="foldseek_hits.tsv from step 8 --query target")
-    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--out-dir", required=True,
+                    help="the target's root, e.g. <out>/08_specificity/Mcl1. "
+                         "Results go in its target/ subdirectory; pass the full "
+                         "path or --no-subdir to override.")
+    ap.add_argument("--no-subdir", action="store_true",
+                    help="write straight into --out-dir, without the target/ "
+                         "subdirectory")
     ap.add_argument("--designs-csv", default=None)
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
                     help="the target's own accession. Never its paralogs.")
@@ -97,6 +119,7 @@ def main():
     ap.add_argument("--time", default="01:00:00")
     ap.add_argument("--submit", action="store_true")
     a = ap.parse_args()
+    a.out_dir = apply_layout(a.out_dir, "target", a.no_subdir)
 
     out = Path(a.out_dir).resolve()
     (out / "logs").mkdir(parents=True, exist_ok=True)
