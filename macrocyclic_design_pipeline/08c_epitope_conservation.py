@@ -41,6 +41,7 @@ import argparse
 import csv
 import importlib.util
 import sys
+import time
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -182,6 +183,7 @@ def main():
     print(f"[*] {len(hits)} hit(s) above TM {a.tm_cutoff}:")
     for name, (tm, _p) in hits:
         print(f"      {name:<34} TM {tm:.3f}")
+    sys.stdout.flush()
 
     paths = {}
     for line in Path(a.hits_tsv).read_text().splitlines():
@@ -194,13 +196,22 @@ def main():
         paths = {d: p for d, p in paths.items() if d in keep}
     if not paths:
         raise SystemExit("[FATAL] no designs selected")
-    print(f"[*] {len(paths)} design(s)")
+    print(f"[*] {len(paths)} design(s)", flush=True)
 
     alns = {name: parse_alignment(p[11], p[12], p[7], p[9])
             for name, (_tm, p) in hits}
 
     rows, by_design = [], []
-    for design, pdb in sorted(paths.items()):
+    items = sorted(paths.items())
+    every = max(1, min(500, len(items) // 20 or 1))
+    t0 = time.time()
+    for n, (design, pdb) in enumerate(items, 1):
+        if n % every == 0 or n == len(items):
+            el = time.time() - t0
+            rate = n / el if el else 0.0
+            eta = (len(items) - n) / rate if rate else 0.0
+            print(f"[*] {n}/{len(items)} designs  ({rate:.0f}/s, ~{eta/60:.1f} min "
+                  f"left)", flush=True)
         try:
             pos, n_target = epitope_positions(
                 Path(pdb), a.contact_cutoff, a.macrocycle_chain, a.target_chain)

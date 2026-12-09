@@ -38,7 +38,9 @@ OUT="__OUT__"
 mkdir -p "${OUT}/logs"
 echo "=== epitope conservation on $(hostname) ==="
 
-__RUNNER__ python3 "__SCRIPT_DIR__/08c_epitope_conservation.py" \
+# -u: without it Python block-buffers stdout when it is a file, so a
+# tail -f on this log shows nothing until the job ends.
+__RUNNER__ python3 -u "__SCRIPT_DIR__/08c_epitope_conservation.py" \
     --hits-tsv "__HITS_TSV__" \
     --foldseek-hits "__FS_HITS__" \
     --out-dir "${OUT}" \
