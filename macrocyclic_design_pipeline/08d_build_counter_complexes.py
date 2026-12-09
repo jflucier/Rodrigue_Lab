@@ -158,6 +158,10 @@ def main():
     ap.add_argument("--max-fit-rmsd", type=float, default=5.0,
                     help="refuse a graft whose CA superposition is worse than "
                          "this; the pose would be meaningless")
+    ap.add_argument("--shard", type=int, default=None, metavar="I",
+                    help="process only shard I of --n-shards (1-based). Outputs "
+                         "are tagged .shardI and concatenated by the generator.")
+    ap.add_argument("--n-shards", type=int, default=1)
     ap.add_argument("--macrocycle-chain", default=None)
     ap.add_argument("--target-chain", default=None)
     a = ap.parse_args()
@@ -222,6 +226,15 @@ def main():
         paths = {d: p for d, p in paths.items() if d in keep}
     if not paths:
         sys.exit("[FATAL] no designs selected")
+    tag = ""
+    if a.shard:
+        if not 1 <= a.shard <= a.n_shards:
+            sys.exit(f"[FATAL] --shard {a.shard} outside 1..{a.n_shards}")
+        tag = f".shard{a.shard}"
+        ordered = sorted(paths.items())[a.shard - 1::a.n_shards]
+        print(f"[*] shard {a.shard}/{a.n_shards}: {len(ordered)} of {len(paths)} "
+              f"design(s)")
+        paths = dict(ordered)
     n_cplx = len(paths) * len(hits)
     core_h = n_cplx * 5.0 / 3600.0
     print(f"[*] {len(paths)} design(s) x {len(hits)} hit(s) = {n_cplx} complex(es)"
@@ -242,7 +255,9 @@ def main():
                          "fit_rmsd": "", "complex": "", "error": str(e)[:200]})
             continue
         for name, (hatoms, hchain, hca, pairs, tm) in loaded.items():
-            tag = f"{design}__{name}"
+            # NOT `tag`: that is the shard suffix, and shadowing it here made
+            # every shard write its outputs under the last complex's name.
+            cname = f"{design}__{name}"
             row = {"design": design, "hit": name, "hit_tm": f"{tm:.3f}",
                    "n_pairs": "", "fit_rmsd": "", "complex": "", "error": ""}
             P = [tca[q][1] for q, t in pairs if q in tca and t in hca]
@@ -258,18 +273,18 @@ def main():
                 row["error"] = f"CA fit {rms:.2f} A > --max-fit-rmsd"
                 rows.append(row)
                 continue
-            dest = out / "complexes" / f"{tag}.pdb"
+            dest = out / "complexes" / f"{cname}.pdb"
             write_complex(dest, hatoms, hchain, macro, R, tvec)
             row["complex"] = str(dest)
-            listing.append((tag, str(dest)))
+            listing.append((cname, str(dest)))
             rows.append(row)
 
-    with open(out / "graft_report.csv", "w", newline="") as fh:
+    with open(out / f"graft_report{tag}.csv", "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=REPORT, lineterminator="\n")
         w.writeheader()
         w.writerows(rows)
-    (out / "hits.tsv").write_text("".join(f"{t}\t{p}\n" for t, p in listing))
-    with open(out / "designs.csv", "w", newline="") as fh:
+    (out / f"hits{tag}.tsv").write_text("".join(f"{t}\t{p}\n" for t, p in listing))
+    with open(out / f"designs{tag}.csv", "w", newline="") as fh:
         fh.write("design\n")
         fh.writelines(f"{t}\n" for t, _p in listing)
 
@@ -282,7 +297,10 @@ def main():
         rms = sorted(float(r["fit_rmsd"]) for r in ok)
         print(f"CA superposition RMSD: min {rms[0]:.2f}  "
               f"median {rms[len(rms)//2]:.2f}  max {rms[-1]:.2f} A")
-    print(f"\n-> {out}/hits.tsv, {out}/designs.csv, {out}/graft_report.csv")
+    print(f"\n-> {out}/hits{tag}.tsv, {out}/designs{tag}.csv, "
+          f"{out}/graft_report{tag}.csv")
+    if tag:
+        return
     print("\nNext, score them with step 7 exactly as you scored the target:\n")
     print(f"  python {SCRIPT_DIR}/07_generate_rosetta_pipeline.py \\\n"
           f"    --cboltz-out {out} \\\n"

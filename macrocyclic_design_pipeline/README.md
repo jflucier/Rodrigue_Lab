@@ -54,7 +54,8 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
 | 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
 | 8c | `08c_epitope_conservation.py` | Worker: per design, how much of its epitope is conserved in each step-8 hit |
-| 8d | `08d_build_counter_complexes.py` | Grafts each design's macrocycle onto the paralogs, via the step-8 alignment |
+| 8d | `08d_generate_counter_pipeline.py` | Writes the SLURM job for the grafting (one job, forked workers) |
+| 8d | `08d_build_counter_complexes.py` | Worker: grafts each design's macrocycle onto the paralogs, via the step-8 alignment |
 | 8e | `08e_counter_screen_gap.py` | `ddG(paralog) − ddG(target)` per design, with the distribution |
 
 ### Scripts you don't call directly
@@ -496,21 +497,24 @@ orientation. The result is an ordinary two-chain complex, which step 7 scores
 with the code you already validated on the target.
 
 ```bash
-# 1. graft
-python ${PIPE}/08d_build_counter_complexes.py \
+# 1. graft  (one job, 8 forked workers; drop the generator and call
+#            08d_build_counter_complexes.py directly for a small set)
+python ${PIPE}/08d_generate_counter_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1_human_target/foldseek_hits.tsv \
   --proteome-dir  ${OUT}/genome/human_UP000005640 \
   --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
   --out-dir       ${OUT}/08_counter/Mcl1 \
-  --exclude Q07820                     # all 12 hits above TM 0.5 by default
+  --exclude Q07820 --workers 8         # all 12 hits above TM 0.5 by default
+bash ${OUT}/08_counter/Mcl1/submit_graft.sh
 
 # 2. score them with step 7, unchanged
 python ${PIPE}/07_generate_rosetta_pipeline.py \
   --cboltz-out  ${OUT}/08_counter/Mcl1 \
   --designs-csv ${OUT}/08_counter/Mcl1/designs.csv \
   --out-dir     ${OUT}/08_counter/Mcl1/rosetta \
-  --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif --engine pyrosetta
+  --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif --engine pyrosetta \
+  --chunk-size 1000
 bash ${OUT}/08_counter/Mcl1/rosetta/submit_rosetta.sh
 
 # 3. the gap
@@ -539,8 +543,13 @@ binds the same macrocycle in a different mode. Designs in the middle of the
 distribution are the ones that deserve tier 3; designs at the extremes rarely
 change their verdict.
 
-Needs numpy (for the Kabsch fit), so run 08d inside the Rosetta image if your
-login node lacks it.
+Needs numpy (for the Kabsch fit), so pass `--sif` if your compute nodes lack it.
+
+**Disk.** Each complex is a paralog plus a macrocycle, ~150 KB. 5,606 designs ×
+12 paralogs is about 10 GB under `complexes/`. They regenerate from the
+alignment in minutes, so delete them once step 7 has scored them. Raise step 7's
+`--chunk-size` (1000 rather than the default 200) so 67k complexes become ~67
+array tasks instead of ~337 — per-task PyRosetta startup is the only fixed cost.
 
 ### Wall-time reporting (any stage)
 
