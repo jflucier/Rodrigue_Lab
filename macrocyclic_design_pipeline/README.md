@@ -52,7 +52,8 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
 | 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
 | 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
-| 8c | `08c_epitope_conservation.py` | Per design: how much of its epitope is conserved in each step-8 hit |
+| 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
+| 8c | `08c_epitope_conservation.py` | Worker: per design, how much of its epitope is conserved in each step-8 hit |
 
 ### Scripts you don't call directly
 
@@ -427,13 +428,21 @@ so each design's contact residues are mapped through it and checked for
 identity in the hit.
 
 ```bash
-python ${PIPE}/08c_epitope_conservation.py \
+python ${PIPE}/08c_generate_conservation_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1/foldseek_hits.tsv \
   --out-dir       ${OUT}/08_specificity/Mcl1 \
   --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
   --exclude Q07820
+bash ${OUT}/08_specificity/Mcl1/submit_conservation.sh
 ```
+
+One CPU core, no GPU, no container needed (the worker and the step-8 module it
+imports are stdlib-only; `--sif` is there if your site requires an image). The
+cost is one PDB read and one contact scan per design: ~1 min per 1,000 designs,
+so ~8 min for the full 7,987 and seconds for a `--designs-csv` selection. The
+generator refuses a stale `foldseek_hits.tsv` up front rather than letting the
+job queue and fail.
 
 | output | contents |
 |---|---|
