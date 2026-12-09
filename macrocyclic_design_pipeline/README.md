@@ -541,11 +541,22 @@ fixture whose groove is identical but whose far end is bent, the whole-chain fit
 displaces the macrocycle 1.5 Å and the epitope fit 0.00 Å. `--fit-on all`
 reproduces the old behaviour.
 
-8d writes `graft_report.csv` with the fit mode, the number of CA pairs used and
-the superposition RMSD per (design, paralog), and refuses any graft worse than
-`--max-fit-rmsd` (default 5 Å). Note that the RMSD is over the fitted subset, so
-epitope-mode values are small by construction — judge the result by the ddG
-distribution, not by this number.
+**The paralog is trimmed to its aligned region** (`--trim-hit aligned`, the
+default). A proteome contains proteins much larger than the target: one Mcl1 hit
+is 1,220 residues of which 96 align. Superposing that shared domain drapes the
+other 1,100 residues around the grafted macrocycle, and your trimmed target has
+no counterpart for any of it — measured ddG +14,699 kcal/mol, with 16 of 26
+clashing residues outside the alignment and at good pLDDT. Keeping only aligned
+residues removes them. `--trim-hit span` keeps the contiguous first..last aligned
+range instead (so internal insertions stay), `none` keeps the whole chain.
+`--trim-pad` defaults to 0: padding reaches into exactly the unaligned flanks
+that trimming exists to remove.
+
+8d writes `graft_report.csv` with the fit mode, CA pairs used, superposition
+RMSD and `hit_res_kept`/`hit_res_total` per (design, paralog), and refuses any
+graft worse than `--max-fit-rmsd` (default 5 Å). The RMSD is over the fitted
+subset, so epitope-mode values are small by construction — judge the result by
+the ddG distribution, not by this number.
 
 **The approximation:** the macrocycle keeps the pose it adopted on the target,
 and only step 7's FastRelax moves anything. That is standard cross-docking

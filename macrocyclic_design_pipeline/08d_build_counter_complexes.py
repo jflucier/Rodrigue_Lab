@@ -58,7 +58,7 @@ except ImportError:                                           # pragma: no cover
              "Rosetta image (--sif), which has it, or pip install numpy.")
 
 REPORT = ["design", "hit", "hit_tm", "fit_on", "n_pairs", "fit_rmsd",
-          "complex", "error"]
+          "hit_res_kept", "hit_res_total", "complex", "error"]
 
 
 def alignment_pairs(qaln, taln, qstart, tstart):
@@ -111,12 +111,14 @@ def find_structure(proteome: Path, name: str):
 
 
 def write_complex(out: Path, hit_atoms, hit_chain, macro_atoms, R, t,
-                  target_letter="A", macro_letter="B"):
-    """Paralog unchanged + macrocycle moved into its frame, as a 2-chain PDB."""
+                  keep_res=None, target_letter="A", macro_letter="B"):
+    """Paralog (optionally trimmed) + macrocycle moved into its frame."""
     n = 0
     with open(out, "w") as fh:
-        for c, _res, _name, _xyz, raw in hit_atoms:
+        for c, res, _name, _xyz, raw in hit_atoms:
             if c != hit_chain:
+                continue
+            if keep_res is not None and res not in keep_res:
                 continue
             fh.write(raw[:21] + target_letter + raw[22:] + "\n")
             n += 1
@@ -156,6 +158,22 @@ def main():
     ap.add_argument("--tm-metric", choices=("query", "target", "aln"), default="query")
     ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
                     help="the target's own accession")
+    ap.add_argument("--trim-hit", choices=("aligned", "span", "none"),
+                    default="aligned",
+                    help="which of the paralog to keep. 'aligned' (default) keeps "
+                         "only residues aligned to the target, plus --trim-pad "
+                         "neighbours. The proteome holds proteins far larger than "
+                         "the target -- one hit here is 1,220 residues with 96 "
+                         "aligned -- and the unaligned remainder wraps around the "
+                         "grafted macrocycle, which your trimmed target has no "
+                         "counterpart for. Leaving it in sends ddG to +14,000 "
+                         "kcal/mol of pure clash. 'span' keeps the contiguous "
+                         "first..last aligned range (keeps insertions); 'none' "
+                         "keeps the whole chain.")
+    ap.add_argument("--trim-pad", type=int, default=0,
+                    help="residues kept either side of each aligned residue. 0 by "
+                         "default: padding reaches into exactly the unaligned "
+                         "flanks that trimming exists to remove.")
     ap.add_argument("--fit-on", choices=("epitope", "all"), default="epitope",
                     help="which aligned positions the Kabsch fit uses. 'epitope' "
                          "(default) uses only the design's own contact residues "
@@ -283,6 +301,7 @@ def main():
             cname = f"{design}__{name}"
             row = {"design": design, "hit": name, "hit_tm": f"{tm:.3f}",
                    "fit_on": a.fit_on, "n_pairs": "", "fit_rmsd": "",
+                   "hit_res_kept": "", "hit_res_total": "",
                    "complex": "", "error": ""}
             use = pairs
             if a.fit_on == "epitope" and not epi:
@@ -305,12 +324,27 @@ def main():
                 continue
             R, tvec, rms = kabsch(np.asarray(P), np.asarray(Q))
             row["fit_rmsd"] = f"{rms:.2f}"
+
+            # Keep only the part of the paralog that corresponds to the target.
+            aligned_t = [t for _q, t in pairs if t in hca]
+            if a.trim_hit == "none" or not aligned_t:
+                keep_res = None
+            elif a.trim_hit == "span":
+                lo, hi = min(aligned_t), max(aligned_t)
+                keep_res = {hca[i][0] for i in range(lo, hi + 1) if i in hca}
+            else:
+                want = set()
+                for i in aligned_t:
+                    want.update(range(i - a.trim_pad, i + a.trim_pad + 1))
+                keep_res = {hca[i][0] for i in want if i in hca}
+            row["hit_res_total"] = len(hca)
+            row["hit_res_kept"] = len(hca) if keep_res is None else len(keep_res)
             if rms > a.max_fit_rmsd:
                 row["error"] = f"CA fit {rms:.2f} A > --max-fit-rmsd"
                 rows.append(row)
                 continue
             dest = out / "complexes" / f"{cname}.pdb"
-            write_complex(dest, hatoms, hchain, macro, R, tvec)
+            write_complex(dest, hatoms, hchain, macro, R, tvec, keep_res)
             row["complex"] = str(dest)
             listing.append((cname, str(dest)))
             rows.append(row)
@@ -333,6 +367,11 @@ def main():
         rms = sorted(float(r["fit_rmsd"]) for r in ok)
         print(f"CA superposition RMSD: min {rms[0]:.2f}  "
               f"median {rms[len(rms)//2]:.2f}  max {rms[-1]:.2f} A")
+        if a.trim_hit != "none":
+            tot = sum(int(r["hit_res_total"]) for r in ok)
+            kept = sum(int(r["hit_res_kept"]) for r in ok)
+            print(f"paralog trimmed to the aligned region: {kept}/{tot} residues "
+                  f"kept ({100.0 * kept / tot:.0f}%)")
     print(f"\n-> {out}/hits{tag}.tsv, {out}/designs{tag}.csv, "
           f"{out}/graft_report{tag}.csv")
     if tag:
