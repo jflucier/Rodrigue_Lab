@@ -59,7 +59,10 @@ import sys
 import time
 from pathlib import Path
 
-FIELDS = "query,target,alntmscore,qtmscore,ttmscore,evalue,alnlen"
+# The last six are appended, never inserted: 08c_epitope_conservation.py
+# reads them, and the parser below indexes the first seven positionally.
+FIELDS = ("query,target,alntmscore,qtmscore,ttmscore,evalue,alnlen,"
+          "qstart,qend,tstart,tend,qaln,taln")
 COLS = ["design", "query_res", "n_hits", "best_hit", "best_tm", "best_qtm", "best_ttm",
         "best_alntm", "best_evalue", "best_alnlen", "passed", "error"]
 
@@ -136,6 +139,38 @@ def build_query(pdb: Path, mode, cutoff, out: Path, macro=None, targ=None):
     return len({r for _c, r in keep})
 
 
+RETIRED_NOTE = """
+  --query {mode} IS RETIRED. It does not work, and the evidence is conclusive.
+
+  Validated positive control (Mcl1 designs, human proteome, 23,586 structures):
+    --query target  (119-residue chain)
+        self-match Q07820            query-TM 0.944
+        8 Bcl-2 family paralogs      query-TM 0.66 - 0.86
+        unrelated background         query-TM < 0.48
+      A clean gap around the 0.5 cutoff. Works.
+
+    --query epitope (27-residue contact patch, same designs, same proteome)
+        default prefilter : 31 hits across 7,987 queries, 0 designs flagged
+        exhaustive (--prefilter-mode 2), one design, ranked by query-TM:
+            top hits    unrelated proteins at 0.53 - 0.60
+            Q07817 Bcl-xL           rank   486   TM 0.439
+            Q07820 Mcl1 ITSELF      rank   849   TM 0.425
+            Q07812 Bax              rank 13686   TM 0.321
+      The patch cannot find the protein it was cut out of. A 27-residue
+      discontinuous set of fragments superposes onto almost anything, so TM
+      carries no signal at this size. Foldseek's k-mer prefilter rejecting
+      these queries was a symptom, not the cause -- bypassing it only exposes
+      the saturation.
+
+  There is also no per-design signal to look for: every design in a campaign
+  binds the same epitope on the same target, so "does this binding surface
+  resemble something else in the proteome" has ONE answer for the whole run.
+  Use --query target, which answers it in seconds and is validated above.
+
+  Measured 2026-12-08. Do not re-derive this.
+"""
+
+
 PDB_RE = r"\.(pdb|ent)(\.gz)?$"
 
 
@@ -207,7 +242,12 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--designs-csv", default=None,
                     help="restrict to this CSV's 'design' column (e.g. rosetta_selection.csv)")
-    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"), default="epitope")
+    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"),
+                    default="target",
+                    help="what to search with. 'target' (default) is the only "
+                         "validated mode: the whole target chain, one query for "
+                         "the campaign. 'epitope' and 'macrocycle' are RETIRED -- "
+                         "queries that short carry no TM signal; see RETIRED_NOTE.")
     ap.add_argument("--contact-cutoff", type=float, default=5.0,
                     help="heavy-atom distance defining the epitope (A)")
     ap.add_argument("--tm-cutoff", type=float, default=0.5,
@@ -334,6 +374,11 @@ def main():
         print("[WARN] epitope motifs this small give noisy TM-scores. Consider "
               "--contact-cutoff 8 for a larger motif, or --query target for a "
               "coarse but reliable answer.")
+
+    if a.query in ("epitope", "macrocycle"):
+        print("=" * 72)
+        print(RETIRED_NOTE.format(mode=a.query).rstrip())
+        print("=" * 72, flush=True)
 
     if a.max_evalue is not None and a.alignment_type == 1:
         print("[WARN] --max-evalue is being applied under --alignment-type 1, where "

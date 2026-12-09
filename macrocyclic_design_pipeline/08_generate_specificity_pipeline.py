@@ -25,12 +25,22 @@ Python that extracts each design's epitope from its PDB is. So:
 queue forces a split across nodes; 08b_merge_specificity_csvs.py stitches the
 per-shard CSVs back together. Total shards = --n-shards x --workers.
 
-Run the cheap check first:
-    --query target     one query, the whole target chain. If the target has
-                       close structural relatives in the proteome, every design
-                       against it carries off-target risk and no per-design
-                       filter helps. Also builds the shared Foldseek DB.
-then the per-design pass with --query epitope.
+THIS IS A CAMPAIGN-LEVEL GATE, NOT A PER-DESIGN FILTER.
+
+    --query target     one query, the whole target chain, searched against the
+                       host proteome with the target's own entry excluded. If
+                       the target has close structural relatives there, every
+                       design against it carries off-target risk and you need
+                       counter-screens; if it has none, the campaign is clear.
+
+Validated on Mcl1 vs the human proteome: the self-match scores query-TM 0.944
+and the eight Bcl-2 paralogs land at 0.66-0.86, with background below 0.48 --
+a clean gap at the 0.5 cutoff, and it correctly identifies the Bcl-xL/Bcl-2
+selectivity problem that Mcl1 binders are known for.
+
+--query epitope and --query macrocycle are RETIRED. Measured, not assumed: a
+27-residue contact patch ranks the protein it was cut from 849th of 23,586.
+The worker prints the full result if you ask for those modes.
 """
 import argparse
 import json
@@ -123,7 +133,12 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sif", required=True, help="foldseek container")
     ap.add_argument("--designs-csv", default=None)
-    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"), default="epitope")
+    ap.add_argument("--query", choices=("epitope", "macrocycle", "target"),
+                    default="target",
+                    help="'target' (default) is the only validated mode. "
+                         "'epitope'/'macrocycle' are RETIRED: a 27-residue patch "
+                         "ranks its OWN parent protein 849th of 23,586. The worker "
+                         "prints the full evidence if you ask for them anyway.")
     ap.add_argument("--contact-cutoff", type=float, default=5.0)
     ap.add_argument("--tm-cutoff", type=float, default=0.5)
     ap.add_argument("--tm-metric", choices=("query", "target", "aln", "max"),

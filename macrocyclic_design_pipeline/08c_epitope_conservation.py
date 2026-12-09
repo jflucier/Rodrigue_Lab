@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""
+08c_epitope_conservation.py
+
+Step 8 says whether the TARGET has structural relatives in the host proteome.
+This script says whether those relatives are likely to bind the same designs,
+by asking the only question that decides it: are the residues each design
+actually touches conserved in the hit?
+
+No structure prediction. The Foldseek target-mode search already produced a
+residue-level alignment between the target chain and every hit; this walks
+that alignment, maps each design's contact residues through it, and counts how
+many land on an identical residue in the hit.
+
+    target epitope :  L213 V216 F228 R263 ...
+    hit alignment  :  L     V    F    K    ...
+                      ^     ^    ^    x      -> 3/4 conserved
+
+A paralog that shares the fold but differs across the binding groove is a much
+smaller liability than one identical in it, and TM-score alone cannot tell
+them apart: in the Mcl1 control every Bcl-2 family member scores TM 0.66-0.86,
+but they do not all present the same groove.
+
+Run after 08_generate_specificity_pipeline.py --query target:
+
+    python 08c_epitope_conservation.py \\
+      --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \\
+      --foldseek-hits ${OUT}/08_specificity/Mcl1/foldseek_hits.tsv \\
+      --out-dir       ${OUT}/08_specificity/Mcl1 \\
+      --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \\
+      --exclude Q07820
+
+Requires a foldseek_hits.tsv written with the alignment columns (qstart..taln).
+Searches made before 2026-12-08 lack them; re-run step 8, it takes seconds.
+
+Output
+    epitope_conservation.csv            one row per (design, hit)
+    epitope_conservation_by_design.csv  one row per design: its worst hit
+"""
+import argparse
+import csv
+import importlib.util
+import sys
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# The contact/chain logic lives in the step-8 worker; import it rather than
+# keeping a second copy that can drift. The module name starts with a digit,
+# so a plain import statement will not do.
+_spec = importlib.util.spec_from_file_location(
+    "_spec_filter", SCRIPT_DIR / "08_specificity_filter.py")
+_sf = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sf)
+
+COLS = ["design", "hit", "hit_tm", "n_epitope", "n_aligned", "n_identical",
+        "pct_identical", "pct_aligned", "conserved_res", "substituted_res",
+        "flagged", "error"]
+BY_DESIGN = ["design", "n_epitope", "n_hits_checked", "worst_hit", "worst_tm",
+             "worst_pct_identical", "flagged", "error"]
+
+
+def parse_alignment(qaln, taln, qstart, tstart):
+    """{query position -> (query aa, hit aa)} for aligned columns only.
+
+    Positions are 1-based indices into the query structure's residue order,
+    which is the order Foldseek read them from the query PDB.
+    """
+    pairs = {}
+    q, t = int(qstart), int(tstart)
+    for cq, ct in zip(qaln, taln):
+        if cq != "-" and ct != "-":
+            pairs[q] = (cq.upper(), ct.upper())
+        if cq != "-":
+            q += 1
+        if ct != "-":
+            t += 1
+    return pairs
+
+
+def load_hits(path: Path, tm_metric, tm_cutoff, exclude, max_hits):
+    """Best row per hit, above cutoff, sorted by TM descending."""
+    col = {"query": 3, "target": 4, "aln": 2}[tm_metric]
+    best = {}
+    n_rows = n_short = 0
+    for line in path.read_text().splitlines():
+        p = line.split("\t")
+        n_rows += 1
+        if len(p) < 13:
+            n_short += 1
+            continue
+        name = p[1]
+        if any(x and x in name for x in exclude):
+            continue
+        tm = float(p[col])
+        if tm < tm_cutoff:
+            continue
+        if name not in best or tm > best[name][0]:
+            best[name] = (tm, p)
+    if n_rows and n_short == n_rows:
+        raise SystemExit(
+            f"[FATAL] {path} has no alignment columns ({n_short}/{n_rows} rows "
+            f"are short). It was written before the alignment fields were added "
+            f"to step 8. Re-run the target search and try again.")
+    ordered = sorted(best.items(), key=lambda kv: -kv[1][0])
+    return ordered[:max_hits] if max_hits else ordered
+
+
+def epitope_positions(pdb: Path, cutoff, macro=None, targ=None):
+    """(1-based positions in the target chain's residue order, residue count).
+
+    The step-8 target query is the whole target chain written in file order,
+    so the Nth residue of that chain is query position N.
+    """
+    atoms = _sf.read_pdb_atoms(pdb)
+    mc, tc = _sf.pick_chains(atoms, macro, targ)
+    order, seen = [], set()
+    for chain, res, *_ in atoms:
+        if chain == tc and res not in seen:
+            seen.add(res)
+            order.append(res)
+    index = {res: i + 1 for i, res in enumerate(order)}
+
+    binder = [a[3] for a in atoms if a[0] == mc]
+    c2 = cutoff * cutoff
+    contacts = set()
+    for chain, res, _name, (x, y, z), _raw in atoms:
+        if chain != tc or res in contacts:
+            continue
+        for (bx, by, bz) in binder:
+            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
+                contacts.add(res)
+                break
+    return sorted(index[r] for r in contacts), len(order)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hits-tsv", required=True,
+                    help="design list, as given to step 8 (design<TAB>pdb)")
+    ap.add_argument("--foldseek-hits", required=True,
+                    help="foldseek_hits.tsv from --query target")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--designs-csv", default=None,
+                    help="restrict to designs named in this CSV's first column, "
+                         "e.g. rosetta_selection.csv")
+    ap.add_argument("--contact-cutoff", type=float, default=5.0,
+                    help="heavy-atom distance defining a contact residue (A)")
+    ap.add_argument("--tm-cutoff", type=float, default=0.5,
+                    help="only consider proteome hits at or above this TM")
+    ap.add_argument("--tm-metric", choices=("query", "target", "aln"),
+                    default="query")
+    ap.add_argument("--identity-cutoff", type=float, default=0.5,
+                    help="flag a (design, hit) pair when this fraction or more "
+                         "of the design's epitope is identical in the hit")
+    ap.add_argument("--max-hits", type=int, default=25,
+                    help="cap on how many proteome hits to check (0 = all)")
+    ap.add_argument("--exclude", nargs="*", default=[], metavar="STR",
+                    help="drop hits whose name contains any of these. Give the "
+                         "target's own accession; never its paralogs -- those "
+                         "are the point.")
+    ap.add_argument("--macrocycle-chain", default=None)
+    ap.add_argument("--target-chain", default=None)
+    a = ap.parse_args()
+
+    out = Path(a.out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if not a.exclude:
+        print("[WARN] no --exclude: if the target is in this proteome, its own "
+              "entry is a hit and every epitope residue will look 'conserved' "
+              "in it.")
+
+    hits = load_hits(Path(a.foldseek_hits), a.tm_metric, a.tm_cutoff,
+                     a.exclude, a.max_hits)
+    if not hits:
+        print(f"[*] no proteome hit at {a.tm_metric}-TM >= {a.tm_cutoff}. "
+              f"Nothing to check: this target has no structural relatives to "
+              f"cross-react with.")
+        return
+
+    print(f"[*] {len(hits)} hit(s) above TM {a.tm_cutoff}:")
+    for name, (tm, _p) in hits:
+        print(f"      {name:<34} TM {tm:.3f}")
+
+    paths = {}
+    for line in Path(a.hits_tsv).read_text().splitlines():
+        p = line.rstrip("\n").split("\t")
+        if len(p) >= 2 and p[0] != "design":
+            paths[p[0]] = p[1]
+    if a.designs_csv:
+        with open(a.designs_csv, newline="") as fh:
+            keep = {r[0] for r in csv.reader(fh)}
+        paths = {d: p for d, p in paths.items() if d in keep}
+    if not paths:
+        raise SystemExit("[FATAL] no designs selected")
+    print(f"[*] {len(paths)} design(s)")
+
+    alns = {name: parse_alignment(p[11], p[12], p[7], p[9])
+            for name, (_tm, p) in hits}
+
+    rows, by_design = [], []
+    for design, pdb in sorted(paths.items()):
+        try:
+            pos, n_target = epitope_positions(
+                Path(pdb), a.contact_cutoff, a.macrocycle_chain, a.target_chain)
+        except Exception as e:                                    # noqa: BLE001
+            by_design.append({"design": design, "error": str(e)[:200],
+                              **{c: "" for c in BY_DESIGN
+                                 if c not in ("design", "error")}})
+            continue
+        worst = None
+        for name, (tm, _p) in hits:
+            pairs = alns[name]
+            aligned = [q for q in pos if q in pairs]
+            ident = [q for q in aligned if pairs[q][0] == pairs[q][1]]
+            pct = len(ident) / len(pos) if pos else 0.0
+            flagged = pct >= a.identity_cutoff
+            rows.append({
+                "design": design, "hit": name, "hit_tm": f"{tm:.3f}",
+                "n_epitope": len(pos), "n_aligned": len(aligned),
+                "n_identical": len(ident),
+                "pct_identical": f"{pct:.3f}",
+                "pct_aligned": f"{len(aligned) / len(pos):.3f}" if pos else "",
+                "conserved_res": ";".join(f"{pairs[q][0]}{q}" for q in ident),
+                "substituted_res": ";".join(
+                    f"{pairs[q][0]}{q}>{pairs[q][1]}" for q in aligned
+                    if pairs[q][0] != pairs[q][1]),
+                "flagged": str(flagged), "error": "",
+            })
+            if worst is None or pct > worst[2]:
+                worst = (name, tm, pct)
+        by_design.append({
+            "design": design, "n_epitope": len(pos), "n_hits_checked": len(hits),
+            "worst_hit": worst[0], "worst_tm": f"{worst[1]:.3f}",
+            "worst_pct_identical": f"{worst[2]:.3f}",
+            "flagged": str(worst[2] >= a.identity_cutoff), "error": "",
+        })
+
+    with open(out / "epitope_conservation.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=COLS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    with open(out / "epitope_conservation_by_design.csv", "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=BY_DESIGN, lineterminator="\n")
+        w.writeheader()
+        w.writerows(by_design)
+
+    ok = [r for r in by_design if not r["error"]]
+    flagged = [r for r in ok if r["flagged"] == "True"]
+    print(f"\n{len(flagged)}/{len(ok)} design(s) flagged: epitope >= "
+          f"{a.identity_cutoff:.0%} identical in at least one proteome hit")
+    if ok:
+        pcts = sorted(float(r["worst_pct_identical"]) for r in ok)
+        print(f"worst-hit epitope identity: min {pcts[0]:.3f}  "
+              f"median {pcts[len(pcts)//2]:.3f}  max {pcts[-1]:.3f}")
+    per_hit = {}
+    for r in rows:
+        if r["flagged"] == "True":
+            per_hit[r["hit"]] = per_hit.get(r["hit"], 0) + 1
+    for name, n in sorted(per_hit.items(), key=lambda kv: -kv[1]):
+        print(f"  {name:<34} flags {n} design(s)")
+    print(f"\n-> {out}/epitope_conservation.csv")
+    print(f"-> {out}/epitope_conservation_by_design.csv")
+    if flagged:
+        print("\nConservation is a prioritisation signal, not a verdict: it says "
+              "the groove is shared, not that binding transfers. Confirm a "
+              "flagged pair by co-folding the design against that hit "
+              "(steps 4/5) and scoring it (step 7), then rank on the gap "
+              "ddG(target) - ddG(hit).")
+
+
+if __name__ == "__main__":
+    main()

@@ -50,6 +50,9 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 6c | `06c_compare_chai_arms.py` | Paired comparison of two Chai control runs |
 | 7 | `07_generate_rosetta_pipeline.py` | Rosetta ddG / SAP / CMS on the hit list (Methods 2.4) |
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
+| 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
+| 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
+| 8c | `08c_epitope_conservation.py` | Per design: how much of its epitope is conserved in each step-8 hit |
 
 ### Scripts you don't call directly
 
@@ -315,6 +318,146 @@ structure without exactly two chains, or whose shorter chain is over 40
 residues, is refused rather than guessed. This matters because getting it
 backwards fails silently: SAP would be measured over the target and return
 values in the hundreds against a `< 35` cutoff.
+
+### 8. Specificity gate (Foldseek vs the host proteome)
+
+**This is a campaign-level gate, not a per-design filter.** It asks one
+question — *does the target have close structural relatives in the organism
+the designs will be used in?* — and the answer applies to every design in the
+campaign, because every design binds the same epitope on the same target.
+
+```bash
+# proteome: AlphaFold DB bulk download, e.g.
+#   https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/UP000000625_83333_ECOLI_v6.tar
+python ${PIPE}/08_generate_specificity_pipeline.py \
+  --hits-tsv ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --proteome-dir ${OUT}/genome/ecoli_UP000000625 \
+  --out-dir ${OUT}/08_specificity/Mcl1 \
+  --sif ${PIPE}/containers/foldseek_gh200.sif \
+  --exclude Q07820                      # the target's own accession
+bash ${OUT}/08_specificity/Mcl1/submit_specificity.sh
+cat ${OUT}/08_specificity/Mcl1/specificity.csv
+```
+
+`--exclude` takes the target's own accession and nothing else. **Do not exclude
+paralogs** — they are the result. For Mcl1 the Bcl-2 family *is* the known
+selectivity liability.
+
+The Foldseek DB is built once and cached at `<proteome-dir>/foldseek`, shared
+by every target searched against that proteome. It rebuilds automatically if
+structures are added or replaced.
+
+#### Validation (Mcl1, human proteome, 23,586 structures)
+
+The control that justifies the method. The Mcl1 target chain searched against
+the human proteome *must* return the Bcl-2 family, and does:
+
+| accession | protein | query-TM | target-TM |
+|---|---|---|---|
+| Q07820 | MCL1 (self) | 0.944 | 0.331 |
+| Q07817 | BCL2L1 / Bcl-xL | 0.856 | 0.461 |
+| Q16548 | BCL2A1 | 0.847 | 0.597 |
+| P10415 | BCL2 | 0.847 | 0.446 |
+| Q07812 | BAX | 0.832 | 0.539 |
+| Q92843 | BCL2L2 / Bcl-w | 0.829 | 0.535 |
+| Q9HD36 | BCL2L10 | 0.801 | 0.488 |
+| Q9BXK5 | BCL2L13 | 0.752 | 0.212 |
+| Q5TBC7 | BCL2L15 | 0.664 | 0.510 |
+| — | unrelated background | < 0.48 | — |
+
+Nine family members, then a clean gap from 0.66 to 0.48. The default
+`--tm-cutoff 0.5` sits inside it. The same search against the **E. coli**
+proteome returns nothing above cutoff — Mcl1 has no bacterial counterpart, so
+the control campaign is clear.
+
+#### Three things that are easy to get wrong
+
+**TM must be query-normalized** (`--tm-metric query`, the default). Bcl-xL's
+target-normalized TM is 0.461 and Bcl-2's is 0.446 — both *below* cutoff, both
+genuine paralogs. The target chain is a 119-residue slice of full-length
+(350-residue) Mcl1, so normalizing by target length buries every real hit.
+`--tm-metric max` additionally lets a short proteome entry matching a fragment
+of the query score 0.755 on alignments covering a third of it.
+
+**The e-value column is meaningless under `--alignment-type 1`.** TM-align mode
+does not produce homology e-values. Measured: Mcl1 vs its own AlphaFold model,
+query-TM 0.944, **e-value 6.3E-01** — while an unrelated protein at TM 0.24
+scored 2.4E-01, i.e. "better". Any threshold deletes true hits; an earlier run
+with `--max-evalue 1e-3` reported 0 hits for all 7,987 designs for exactly this
+reason. Decide on `--tm-cutoff` alone. The script warns if you combine them.
+
+**Memory scales with `--workers`, not `--cpus`.** Each Foldseek process builds
+its own index of the whole proteome. 8 workers × 23,586 structures against
+`--mem 16G` is killed mid-search (`Kmer matching step died`). Budget roughly
+`n_structures / 1500` GB per worker; the generator prints the figure and warns.
+
+#### `--query epitope` / `--query macrocycle`: retired
+
+The paper's Stage 4 reads as a per-design epitope screen. It does not work, and
+the failure is fundamental rather than a tuning problem.
+
+Same designs, same human proteome:
+
+* default prefilter: **31 hits across 7,987 queries**, 0 designs flagged
+* exhaustive (`--prefilter-mode 2`), one design, ranked by query-TM:
+
+| rank of 23,586 | hit | query-TM |
+|---|---|---|
+| 1–15 | unrelated proteins | 0.53–0.60 |
+| 486 | Q07817 Bcl-xL | 0.439 |
+| **849** | **Q07820 Mcl1 — the protein the patch was cut from** | 0.425 |
+| 13,686 | Q07812 Bax | 0.321 |
+
+A 27-residue discontinuous contact patch cannot find its own parent structure.
+It superposes onto almost anything with a couple of helices, so TM carries no
+signal at that size. Foldseek's k-mer prefilter rejecting these queries was a
+symptom; bypassing it only exposes the saturation.
+
+There is also no per-design signal to look for in the first place: all designs
+in a campaign share one epitope on one target, so the question has one answer
+per campaign. Both modes still run, and print this evidence when they do.
+
+#### 8c. Epitope conservation (what to do with a non-empty hit list)
+
+Step 8 finds relatives of the target; it cannot say whether they would bind the
+same designs. Two paralogs at the same TM can differ completely in the groove.
+`08c_epitope_conservation.py` answers that per design, with no new structure
+prediction: the target-mode search already produced a residue-level alignment,
+so each design's contact residues are mapped through it and checked for
+identity in the hit.
+
+```bash
+python ${PIPE}/08c_epitope_conservation.py \
+  --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --foldseek-hits ${OUT}/08_specificity/Mcl1/foldseek_hits.tsv \
+  --out-dir       ${OUT}/08_specificity/Mcl1 \
+  --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
+  --exclude Q07820
+```
+
+| output | contents |
+|---|---|
+| `epitope_conservation.csv` | one row per (design, hit): `n_epitope`, `n_identical`, `pct_identical`, and the actual substitutions, e.g. `L213>M;R263>K` |
+| `epitope_conservation_by_design.csv` | one row per design: its worst hit and that hit's identity |
+
+`--identity-cutoff` (default 0.5) sets what counts as flagged. Hits below
+`--tm-cutoff` are ignored, and `--exclude` takes the target's own accession —
+without it the target matches itself and every epitope residue looks conserved.
+
+**This requires the alignment columns** (`qstart..taln`) in `foldseek_hits.tsv`,
+added to step 8 on 2026-12-08. An older search has 7 columns and the script
+says so; re-run step 8, it takes seconds.
+
+Conservation is a prioritisation signal, not a verdict — a shared groove makes
+binding plausible, not certain. To confirm a flagged pair:
+
+1. Run steps 4/5 on that design × that hit (200 designs × 8 hits = 1,600
+   predictions, a fraction of one step-4 round).
+2. Run step 7 ddG on the resulting complexes.
+3. Rank on the **gap**, `ddG(target) − ddG(best hit)`, not on absolute ddG.
+   A design at −60/−58 is worse than one at −50/−20.
+
+Steps 1–3 of that confirmation are not yet wired up as a script.
 
 ### Wall-time reporting (any stage)
 
