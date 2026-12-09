@@ -72,6 +72,17 @@ def build_cache(prot: Path, cache: Path):
             print(f"    {n}/{len(files)}", file=sys.stderr, flush=True)
     if misses:
         print(f"[WARN] {misses} structure(s) had no DBREF line", file=sys.stderr)
+    accs = {r[0] for r in rows}
+    genes = {}
+    for r in rows:
+        genes.setdefault(r[2], set()).add(r[0])
+    multi = {g: a for g, a in genes.items() if len(a) > 1}
+    print(f"[*] {len(rows)} structure(s), {len(accs)} accession(s), "
+          f"{len(genes)} gene name(s)", file=sys.stderr)
+    if multi:
+        print(f"[WARN] {len(multi)} gene name(s) map to more than one accession, "
+              f"e.g. {list(multi)[:5]}. Those must be given as accessions.",
+              file=sys.stderr)
     try:
         with open(cache, "w") as fh:
             fh.write("accession\tentry_name\tgene\tfile\n")
@@ -124,17 +135,23 @@ def main():
         for r in exact or rows:
             print("\t".join(r[:3]))
         return
-    if len(exact) == 1:
-        print(exact[0][0])
+    # AlphaFold splits long proteins into fragments -- AF-Q03164-F3, -F4, ...
+    # are separate files sharing one accession. Several matching rows is the
+    # normal case for those, not an ambiguity, so collapse before judging.
+    accs = sorted({r[0] for r in exact})
+    if len(accs) == 1:
+        if len(exact) > 1:
+            print(f"[*] {a.name}: {len(exact)} fragment file(s), accession "
+                  f"{accs[0]}", file=sys.stderr)
+        print(accs[0])
         return
     if not exact:
         near = sorted({r[2] for r in rows if want in r[2].upper()})[:15]
         sys.exit(f"[FATAL] no entry with gene name {a.name!r} in {prot}."
                  + (f" Did you mean: {', '.join(near)}?" if near else
                     " Check the name, or pass the accession directly."))
-    sys.exit(f"[FATAL] {a.name!r} matches {len(exact)} entries: "
-             f"{', '.join(r[0] + ' (' + r[1] + ')' for r in exact[:10])}. "
-             f"Pass the accession you want.")
+    sys.exit(f"[FATAL] {a.name!r} matches {len(accs)} different accessions: "
+             f"{', '.join(accs[:10])}. Pass the one you want.")
 
 
 if __name__ == "__main__":
