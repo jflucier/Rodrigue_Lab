@@ -241,6 +241,19 @@ def cyclize_macrocycle(a, pose, macro):
             f"residue {end}); a peptide bond is ~1.33 A. This backbone was never "
             f"closed, so it is a bad sample rather than a scoring failure "
             f"(raise --max-terminus-gap to score it anyway)")
+    # Strip the terminus variants first. A PDB dumped by PyRosetta carries a
+    # LINK record for the head-to-tail bond, and pose_from_file reads it back,
+    # so the design models arrive with no terminus variants and this is a
+    # no-op. A complex assembled from plain ATOM records has no LINK record,
+    # Rosetta applies NtermProteinFull / CtermProteinFull, and the bond cannot
+    # be declared: "LEU:NtermProteinFull doesnt have connection at N".
+    from pyrosetta.rosetta.core.pose import (                  # noqa: PLC0415
+        remove_lower_terminus_type_from_pose_residue,
+        remove_upper_terminus_type_from_pose_residue)
+    if pose.residue(begin).is_lower_terminus():
+        remove_lower_terminus_type_from_pose_residue(pose, begin)
+    if pose.residue(end).is_upper_terminus():
+        remove_upper_terminus_type_from_pose_residue(pose, end)
     pose.conformation().declare_chemical_bond(begin, "N", end, "C")
     core_conformation.add_variant_type_to_conformation_residue(
         pose.conformation(), core_chemical.VariantType.CUTPOINT_UPPER, begin)
