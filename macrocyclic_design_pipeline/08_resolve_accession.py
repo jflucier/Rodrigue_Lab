@@ -20,9 +20,19 @@ Use it to fill in --exclude without hard-coding an accession:
 
 Matching is on the gene part of the entry name (MCL1 in MCL1_HUMAN), case
 insensitive and exact. An accession passed as --name is returned unchanged if
-the proteome contains it. Anything ambiguous or absent is an error listing the
-candidates -- it never guesses, because a wrong --exclude silently removes the
-wrong protein from the specificity screen.
+the proteome contains it.
+
+Where one gene name covers several accessions -- common outside the human
+proteome -- all of them are printed comma-separated, which is what --exclude
+wants:
+
+    Q07820,Q07822
+
+AlphaFold fragments of one protein (AF-Q03164-F3, -F4, ...) collapse to their
+single accession first, so they never inflate that list. --strict refuses
+instead of returning several. A name that matches nothing is always an error
+listing near misses: a wrong --exclude silently removes the wrong protein from
+the specificity screen, so guessing is worse than stopping.
 """
 import argparse
 import gzip
@@ -114,6 +124,9 @@ def main():
     ap.add_argument("--cache", default=None,
                     help=f"default <proteome-dir>/{CACHE}")
     ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--strict", action="store_true",
+                    help="refuse when a gene name maps to more than one "
+                         "accession, instead of returning all of them")
     ap.add_argument("--list", action="store_true",
                     help="print every match instead of requiring exactly one")
     a = ap.parse_args()
@@ -139,19 +152,25 @@ def main():
     # are separate files sharing one accession. Several matching rows is the
     # normal case for those, not an ambiguity, so collapse before judging.
     accs = sorted({r[0] for r in exact})
-    if len(accs) == 1:
-        if len(exact) > 1:
-            print(f"[*] {a.name}: {len(exact)} fragment file(s), accession "
-                  f"{accs[0]}", file=sys.stderr)
-        print(accs[0])
+    if accs:
+        if len(exact) > len(accs):
+            print(f"[*] {a.name}: {len(exact)} file(s) (AlphaFold fragments) for "
+                  f"{len(accs)} accession(s)", file=sys.stderr)
+        if len(accs) > 1:
+            if a.strict:
+                sys.exit(f"[FATAL] {a.name!r} matches {len(accs)} accessions: "
+                         f"{', '.join(accs)}. Pass the one you want, or drop "
+                         f"--strict to get them all.")
+            print(f"[*] {a.name}: {len(accs)} accessions share this gene name; "
+                  f"returning all of them for --exclude", file=sys.stderr)
+        print(",".join(accs))
         return
     if not exact:
         near = sorted({r[2] for r in rows if want in r[2].upper()})[:15]
         sys.exit(f"[FATAL] no entry with gene name {a.name!r} in {prot}."
                  + (f" Did you mean: {', '.join(near)}?" if near else
                     " Check the name, or pass the accession directly."))
-    sys.exit(f"[FATAL] {a.name!r} matches {len(accs)} different accessions: "
-             f"{', '.join(accs[:10])}. Pass the one you want.")
+
 
 
 if __name__ == "__main__":

@@ -309,6 +309,9 @@ def main():
     ap.add_argument("--keep-tmp", action="store_true",
                     help="keep Foldseek's scratch directory")
     a = ap.parse_args()
+    # --exclude may arrive comma-separated, as 08_resolve_accession.py prints it
+    # for a gene name covering several accessions.
+    a.exclude = [x for e in a.exclude for x in str(e).split(",") if x]
 
     fs = shutil.which(a.foldseek) or (a.foldseek if Path(a.foldseek).is_file() else None)
     if not fs:

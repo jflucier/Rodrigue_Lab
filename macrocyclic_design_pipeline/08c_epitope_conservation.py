@@ -188,6 +188,9 @@ def main():
     ap.add_argument("--macrocycle-chain", default=None)
     ap.add_argument("--target-chain", default=None)
     a = ap.parse_args()
+    # --exclude may arrive comma-separated, as 08_resolve_accession.py prints it
+    # for a gene name covering several accessions.
+    a.exclude = [x for e in a.exclude for x in str(e).split(",") if x]
 
     out = Path(a.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
