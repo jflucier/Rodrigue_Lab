@@ -243,8 +243,9 @@ def main():
         for r in rows:
             n = r["arm"]
             line = (f"  {n:<{w}} N {r['designs']:>5}  duplicates "
-                    f"{dups[n]:>4}   S ~ {S[n]:>10,.0f}"
-                    f"   {S[n] / S[base['arm']]:>4.1f}x")
+                    f"{dups[n]:>4}   S ~ {S[n]:>10,.0f}")
+            if len(rows) > 1:
+                line += f"   {S[n] / S[base['arm']]:>4.1f}x"
             if n != base["arm"]:
                 exp = dups[base["arm"]] * (r["designs"] / base["designs"]) ** 2
                 obs = dups[n]
@@ -262,6 +263,11 @@ def main():
         print("  events, so treat the ratios as approximate and the P-values as")
         print("  the evidence that they differ at all.")
 
+    if len(rows) < 2:
+        # Single arm: nothing to compare against. The sequence-space block
+        # above is still the useful output -- it is an absolute measurement,
+        # not a comparison, so it works on one campaign with no sweep.
+        return
     print(f"\nrelative to {base['arm']!r}:")
     for r in rows[1:]:
         du = (r["unique_rings"] / base["unique_rings"] - 1) * 100 \
