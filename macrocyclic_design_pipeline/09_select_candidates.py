@@ -375,6 +375,10 @@ def main():
         raise SystemExit("[FATAL] no metric columns found in any input")
 
     designs = [d for d in canon if d in data and len(data[d]) >= a.min_metrics]
+    # The specificity gate applies to CANDIDATES. A matched negative is a
+    # non-binder control, so excluding designs that bind off-targets would
+    # only starve the pool it is drawn from.
+    ungated = list(designs)
     if a.max_n_bound is not None:
         before = len(designs)
         missing = sum(1 for d in designs if data[d].get("n_bound") is None)
@@ -420,15 +424,16 @@ def main():
             del w["target_ddg"]
     ranks = {}
     for c in w:
-        vals = [data[d].get(c) for d in designs]
+        vals = [data[d].get(c) for d in ungated]
         if METRICS[c][1] is False:                  # higher is better
             vals = [None if v is None else -v for v in vals]
         ranks[c] = percentile_ranks(vals)
-    comp = []
-    for i, d in enumerate(designs):
+    comp_all = {}
+    for i, d in enumerate(ungated):
         num = [(w[c], ranks[c][i]) for c in w if ranks[c][i] is not None]
-        comp.append(sum(x * r for x, r in num) / sum(x for x, _ in num)
-                    if num else 1.0)
+        comp_all[d] = (sum(x * r for x, r in num) / sum(x for x, _ in num)
+                       if num else 1.0)
+    comp = [comp_all[d] for d in designs]
     order = sorted(range(len(designs)), key=lambda i: comp[i])
     ranked = [designs[i] for i in order]
 
@@ -588,10 +593,21 @@ def main():
     if n_ctrl and ctypes:
         import random                                          # noqa: PLC0415
         rng = random.Random(a.seed)
-        comp_of = {d: comp[designs.index(d)] for d in designs}
-        cut = sorted(comp_of.values())[min(len(comp_of) - 1,
-                                           int(a.neg_quantile * len(comp_of)))]
-        pool = [d for d in ranked if comp_of[d] >= cut and d not in set(picked)]
+        comp_of = comp_all
+        vals = sorted(comp_of[d] for d in ungated)
+        cut = vals[min(len(vals) - 1, int(a.neg_quantile * len(vals)))]
+        # Exclude by SEQUENCE, not just by design id. Two designs can share a
+        # canonical sequence with different backbones and therefore different
+        # metrics: one scores well and becomes a candidate, its twin scores
+        # badly and lands here. Ordering the same peptide as both a predicted
+        # binder and a predicted non-binder is a contradiction, not a control.
+        chosen_seqs = {canon[d] for d in picked}
+        pool = sorted((d for d in ungated
+                       if comp_of[d] >= cut and canon[d] not in chosen_seqs),
+                      key=lambda d: comp_of[d])
+        print(f"[*] negative pool: {len(pool)} design(s) below the "
+              f"{a.neg_quantile:.0%} quantile, drawn from all {len(ungated)} "
+              f"scored design(s)")
         taken_seqs = {canon[d] for d in picked}
         used_neg = set()
         per = {t: n_ctrl // len(ctypes) for t in ctypes}
@@ -608,9 +624,15 @@ def main():
                 # "does not bind" with "does not splice" inside the one
                 # comparison the control exists to make.
                 pm = canon[parent][-1]
+                pl = len(canon[parent])
                 best, bid, bkey = None, -1.0, -1.0
                 for d in pool:
-                    if d in used_neg:
+                    if canon[d] in chosen_seqs or len(canon[d]) != pl:
+                        # Same length, always. identity() is 0 across lengths,
+                        # so a different-length design looks maximally
+                        # unrelated and then wins on the junction bonus alone
+                        # -- 18 of 100 negatives in one run were picked that
+                        # way. Length is also its own splicing variable.
                         continue
                     sim = identity(canon[parent], canon[d])
                     # Both matter, so trade them rather than ordering them.
@@ -623,6 +645,7 @@ def main():
                 if best is None or bid < a.neg_min_identity:
                     break
                 used_neg.add(best)
+                chosen_seqs.add(canon[best])
                 # Say what this control actually is. A negative that shares
                 # most of its sequence with the parent isolates the few
                 # substitutions; one that shares little is a generic
