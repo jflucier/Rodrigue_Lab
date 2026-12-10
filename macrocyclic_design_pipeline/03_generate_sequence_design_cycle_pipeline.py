@@ -41,7 +41,7 @@ Per-backbone results: <out-dir>/<stem>/round<r>/<stem>_r<r>.pdb
 
 Usage:
     python 03_generate_sequence_design_cycle_pipeline.py --backbones-dir BB --out-dir OUT \
-        --sif /path/combined.sif --n-rounds 4 [--submit]
+        --sif <pipeline>/containers/proteinmpnn.sif --n-rounds 4 [--submit]
 """
 import argparse
 import math
@@ -523,7 +523,7 @@ def main():
     ap.add_argument("--backbones-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sif", "--proteinmpnn-sif", dest="sif", required=True,
-                    help="Combined SIF containing ProteinMPNN and PyRosetta")
+                    help="one image holding BOTH ProteinMPNN and PyRosetta: step 3 runs the MPNN and the FastRelax halves from the same --sif. That is containers/proteinmpnn.sif, which is built From: rosetta_pyrosetta.clean.sif and therefore contains both.")
     ap.add_argument("--n-rounds", type=int, default=4)
     ap.add_argument("--max-backbones", type=int, default=None)
     ap.add_argument("--queue", default="gh-bio", help="GPU partition (MPNN step)")

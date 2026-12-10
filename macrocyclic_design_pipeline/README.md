@@ -49,6 +49,8 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 6b | `06b_merge_chai_csvs.py` | Merges Chai CSVs; builds the final hit list. Excludes rescues by default. |
 | 6c | `06c_compare_chai_arms.py` | Paired comparison of two Chai control runs |
 | 7 | `07_generate_rosetta_pipeline.py` | Rosetta ddG / SAP / CMS on the hit list (Methods 2.4) |
+| 3g | `03g_generate_temp_sweep.py` | Sets up a controlled MPNN temperature sweep on one shared backbone subsample |
+| 3h | `03h_compare_temp_arms.py` | Compares the arms: unique rings vs downstream recovery |
 | 3f | `03f_dedup_designs.py` | Collapses designs that are the same ring before step 4 folds them twice |
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
 | 8 | `08_resolve_accession.py` | Gene name → UniProt accession, read from the proteome's own DBREF lines |
@@ -200,6 +202,61 @@ kill the chain and fix it rather than paying for three more rounds.
 of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
 test a change to the closure protocol, and `--worst-first` puts the most open
 backbones first, where a fix has to prove itself.
+
+### 3g/3h. MPNN temperature sweep (is diversity free?)
+
+03f removes duplicates after the fact. This asks whether fewer need to be made.
+
+**The lever is the temperature LIST, not "the temperature".** Step 3 asks
+ProteinMPNN for `--num-seq-per-temp` samples at each of `--mpnn-temps`, and its
+selection loop takes the **first** sample satisfying the one-serine constraint,
+then breaks. ProteinMPNN emits samples in the order the temperatures are given,
+so with the default list — `0.0001 0.02 0.04 ...` — the accepted sequence is
+almost always a near-argmax one. The effective sampling temperature is the
+**first entry**; raising the others changes nothing. That is the mechanism
+behind the 378 cross-backbone duplicates: near-deterministic decoding gives
+similar backbones the same answer.
+
+```bash
+# 1. set up the arms (one shared backbone subsample, temperature is the only difference)
+python ${PIPE}/03g_generate_temp_sweep.py \
+  --backbones-dir ${OUT}/02_rfdiffusion_outputs/Mcl1 \
+  --out-dir       ${OUT}/03g_temp_sweep/Mcl1 \
+  --sif           ${PIPE}/containers/proteinmpnn.sif \
+  --n-backbones 300
+bash ${OUT}/03g_temp_sweep/Mcl1/submit_all_arms.sh
+
+# 2. fold each arm with step 4 as usual, then compare
+python ${PIPE}/03h_compare_temp_arms.py \
+  --arm baseline=${OUT}/03g_temp_sweep/Mcl1/baseline \
+  --arm warm=${OUT}/03g_temp_sweep/Mcl1/warm \
+  --arm hot=${OUT}/03g_temp_sweep/Mcl1/hot \
+  --metrics baseline=<04 out>/baseline/afcyc_filter_summary.csv \
+  --metrics warm=<04 out>/warm/afcyc_filter_summary.csv \
+  --metrics hot=<04 out>/hot/afcyc_filter_summary.csv \
+  --metric-col ipae --metric-max 0.23
+```
+
+Default arms: `baseline` is step 3's own list, `warm` is `0.05 0.08 0.10 0.15
+0.20`, `hot` is `0.15 0.20 0.25 0.30`. Override with `--arm NAME=TEMPS`; an arm
+whose minimum is not first gets a warning, since that list does not sample
+where it appears to.
+
+**Reading the result.** Two columns, together:
+
+| unique rings | recovery | conclusion |
+|---|---|---|
+| up | flat | free diversity — adopt the hotter arm |
+| up | down | uniqueness bought with quality — is the trade worth it? |
+| flat | — | temperature is not the lever; duplicates come from similar backbones |
+
+03h prints both plus the deltas against the first arm, and labels which case it
+is. Without `--metrics` it reports diversity alone, which still answers whether
+temperature moves anything.
+
+Cost: `n_backbones x n_arms x n_rounds` designs through steps 3 and 4. 300 x 3
+x 4 is ~3,600 — a fraction of a campaign, and the only way to find out whether
+the 30,000 backbones of the real run could yield more distinct peptides.
 
 ### 3f. Deduplicate before folding
 

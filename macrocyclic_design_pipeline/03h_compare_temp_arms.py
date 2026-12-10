@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""
+03h_compare_temp_arms.py
+
+Compares the arms of a 03g temperature sweep on the two things that matter:
+how many DISTINCT macrocycles each produced, and what fraction of them
+survived the downstream filter.
+
+The question is not "which arm makes more unique sequences" -- a hot enough
+arm always does, by making worse ones. It is whether uniqueness is free. Read
+the two columns together:
+
+    unique rings up, recovery flat   -> free diversity, adopt the hotter arm
+    unique rings up, recovery down   -> you are buying uniqueness with quality
+    unique rings flat                -> temperature is not the lever; the
+                                        duplicates come from the backbones
+                                        being similar, not from cold sampling
+
+    python 03h_compare_temp_arms.py \\
+      --arm baseline=${OUT}/03g_temp_sweep/Mcl1/baseline \\
+      --arm warm=${OUT}/03g_temp_sweep/Mcl1/warm \\
+      --arm hot=${OUT}/03g_temp_sweep/Mcl1/hot \\
+      --metrics baseline=<04 out>/baseline/afcyc_filter_summary.csv \\
+      --metrics warm=<04 out>/warm/afcyc_filter_summary.csv \\
+      --metrics hot=<04 out>/hot/afcyc_filter_summary.csv \\
+      --metric-col ipae --metric-max 0.23
+
+Without --metrics it reports diversity only, which is still enough to see
+whether temperature moves the needle at all.
+"""
+import argparse
+import csv
+import math
+from collections import defaultdict
+from pathlib import Path
+
+THREE_TO_ONE = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q",
+    "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K",
+    "MET": "M", "PHE": "F", "PRO": "P", "SER": "S", "THR": "T", "TRP": "W",
+    "TYR": "Y", "VAL": "V", "MSE": "M",
+}
+
+
+def sequence_of(pdb: Path, chain=None):
+    res, order = {}, []
+    try:
+        for line in pdb.read_text().splitlines():
+            if line.startswith("ATOM"):
+                k = (line[21], line[22:27])
+                if k not in res:
+                    res[k] = line[17:20].strip()
+                    order.append(k)
+    except OSError:
+        return None
+    if not order:
+        return None
+    chains = defaultdict(list)
+    for k in order:
+        chains[k[0]].append(k)
+    pick = chain or min(chains, key=lambda c: len(chains[c]))
+    return "".join(THREE_TO_ONE.get(res[k], "X") for k in chains[pick])
+
+
+def canon(seq, nuc="S"):
+    i = seq.find(nuc)
+    return (seq[i:] + seq[:i]) if i >= 0 else None
+
+
+def scan(root: Path, chain, nuc):
+    designs, rings, bb_rings, converged = [], set(), defaultdict(set), 0
+    for pdb in sorted(root.glob("*/round*/*_r*.pdb")):
+        seq = sequence_of(pdb, chain)
+        ring = canon(seq, nuc) if seq else None
+        designs.append((pdb.stem, ring))
+        if ring:
+            rings.add(ring)
+            bb_rings[pdb.stem.rsplit("_r", 1)[0]].add(ring)
+    converged = len(list(root.glob("*/converged")))
+    return designs, rings, bb_rings, converged
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--arm", action="append", required=True, metavar="NAME=DIR")
+    ap.add_argument("--metrics", action="append", default=[], metavar="NAME=CSV",
+                    help="step-4 output for an arm, to measure recovery")
+    ap.add_argument("--metric-col", default="ipae")
+    ap.add_argument("--metric-max", type=float, default=None,
+                    help="a design passes when metric-col is at or below this")
+    ap.add_argument("--metric-min", type=float, default=None,
+                    help="...or at or above this, for a higher-is-better metric")
+    ap.add_argument("--chain", default=None)
+    ap.add_argument("--nucleophile", default="S")
+    a = ap.parse_args()
+
+    arms = {}
+    for spec in a.arm:
+        name, _, d = spec.partition("=")
+        if not d:
+            raise SystemExit(f"[FATAL] --arm wants NAME=DIR, got {spec!r}")
+        p = Path(d).resolve()
+        if not p.is_dir():
+            raise SystemExit(f"[FATAL] arm {name}: no such directory {p}")
+        arms[name.strip()] = p
+    mets = {}
+    for spec in a.metrics:
+        name, _, f = spec.partition("=")
+        mets[name.strip()] = Path(f)
+    unknown = set(mets) - set(arms)
+    if unknown:
+        raise SystemExit(f"[FATAL] --metrics for unknown arm(s): {unknown}")
+    if mets and a.metric_max is None and a.metric_min is None:
+        raise SystemExit("[FATAL] --metrics needs --metric-max or --metric-min")
+
+    rows = []
+    for name, root in arms.items():
+        designs, rings, bb_rings, conv = scan(root, a.chain, a.nucleophile)
+        nd = len(designs)
+        nb = len(bb_rings)
+        row = {"arm": name, "designs": nd, "backbones": nb,
+               "unique_rings": len(rings),
+               "rings_per_backbone": len(rings) / nb if nb else 0.0,
+               "dup_rate": 1 - len(rings) / nd if nd else 0.0,
+               "converged": conv, "passed": "", "recovery": ""}
+        if name in mets:
+            f = mets[name]
+            if not f.is_file():
+                print(f"[WARN] arm {name}: no such metrics file {f}")
+            else:
+                with open(f, newline="") as fh:
+                    rdr = csv.DictReader(fh)
+                    if a.metric_col not in (rdr.fieldnames or []):
+                        raise SystemExit(
+                            f"[FATAL] {f} has no column {a.metric_col!r} "
+                            f"(columns: {rdr.fieldnames})")
+                    tot = ok = 0
+                    for r in rdr:
+                        try:
+                            v = float(r[a.metric_col])
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isnan(v):
+                            continue
+                        tot += 1
+                        if (a.metric_max is not None and v <= a.metric_max) or \
+                           (a.metric_min is not None and v >= a.metric_min):
+                            ok += 1
+                row["passed"] = ok
+                row["recovery"] = ok / tot if tot else 0.0
+        rows.append(row)
+
+    w = max(len(r["arm"]) for r in rows) + 2
+    print(f"\n{'arm':<{w}}{'designs':>9}{'backbones':>11}{'unique':>9}"
+          f"{'rings/bb':>10}{'dup rate':>10}{'converged':>11}"
+          f"{'passed':>9}{'recovery':>10}")
+    print("-" * (w + 79))
+    for r in rows:
+        rec = f"{r['recovery']:.3f}" if r["recovery"] != "" else "-"
+        print(f"{r['arm']:<{w}}{r['designs']:>9}{r['backbones']:>11}"
+              f"{r['unique_rings']:>9}{r['rings_per_backbone']:>10.2f}"
+              f"{r['dup_rate']:>10.3f}{r['converged']:>11}"
+              f"{str(r['passed'] or '-'):>9}{rec:>10}")
+
+    base = rows[0]
+    print(f"\nrelative to {base['arm']!r}:")
+    for r in rows[1:]:
+        du = (r["unique_rings"] / base["unique_rings"] - 1) * 100 \
+            if base["unique_rings"] else 0.0
+        line = f"  {r['arm']:<{w}} unique rings {du:+.1f}%"
+        if r["recovery"] != "" and base["recovery"] != "":
+            dr = (r["recovery"] - base["recovery"]) * 100
+            line += f"   recovery {dr:+.1f} pp"
+            if du > 5 and dr > -1:
+                line += "   <- more diversity at no measurable cost"
+            elif du > 5:
+                line += "   <- diversity bought with quality; is the trade worth it?"
+            elif abs(du) <= 5:
+                line += "   <- temperature is not the lever here"
+        print(line)
+    if not mets:
+        print("\n(no --metrics given: diversity only. Fold each arm with step 4 "
+              "and pass its summary to see whether the extra sequences survive.)")
+
+
+if __name__ == "__main__":
+    main()
