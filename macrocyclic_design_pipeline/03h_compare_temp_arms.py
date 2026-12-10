@@ -72,6 +72,11 @@ def canon(seq, nuc="S"):
     return (seq[i:] + seq[:i]) if i >= 0 else None
 
 
+def dup_rate(rings):
+    n = len(rings)
+    return (1 - len(set(rings)) / n) if n else 0.0
+
+
 def scan(root: Path, chain, nuc):
     designs, rings, bb_rings, converged = [], set(), defaultdict(set), 0
     for pdb in sorted(root.glob("*/round*/*_r*.pdb")):
@@ -135,7 +140,9 @@ def main():
                "unique_rings": len(rings),
                "rings_per_backbone": len(rings) / nb if nb else 0.0,
                "dup_rate": 1 - len(rings) / nd if nd else 0.0,
-               "converged": conv, "passed": "", "recovery": ""}
+               "uniq_per_design": len(rings) / nd if nd else 0.0,
+               "converged": conv, "passed": "", "recovery": "",
+               "dup_passed": "", "n_matched": 0}
         if name in mets:
             f = mets[name]
             if not f.is_file():
@@ -171,34 +178,76 @@ def main():
                             ok += 1
                 row["passed"] = ok
                 row["recovery"] = ok / tot if tot else 0.0
+                # Duplicate rate among the designs that SURVIVED the filter.
+                # If it is far above the rate over all designs, duplicates are
+                # being concentrated by selection rather than produced by
+                # sampling -- convergent sequences are the ones that pass, and
+                # no sampling change will prevent them.
+                ring_of = dict(designs)
+                with open(f, newline="") as fh:
+                    kept = [ring_of.get(r["design"]) for r in csv.DictReader(fh)
+                            if ring_of.get(r["design"])
+                            and str(r.get(col, "")).strip().lower()
+                            in ("true", "1", "yes", "y", "pass", "passed")] \
+                        if a.pass_col else []
+                if kept:
+                    row["dup_passed"] = dup_rate(kept)
+                    row["n_matched"] = len(kept)
         rows.append(row)
 
     w = max(len(r["arm"]) for r in rows) + 2
-    print(f"\n{'arm':<{w}}{'designs':>9}{'backbones':>11}{'unique':>9}"
-          f"{'rings/bb':>10}{'dup rate':>10}{'converged':>11}"
+    print(f"\n{'arm':<{w}}{'designs':>9}{'backbones':>11}{'des/bb':>8}"
+          f"{'unique':>9}{'uniq/des':>10}{'dup rate':>10}{'converged':>11}"
           f"{'passed':>9}{'recovery':>10}")
-    print("-" * (w + 79))
+    print("-" * (w + 97))
     for r in rows:
         rec = f"{r['recovery']:.3f}" if r["recovery"] != "" else "-"
-        print(f"{r['arm']:<{w}}{r['designs']:>9}{r['backbones']:>11}"
-              f"{r['unique_rings']:>9}{r['rings_per_backbone']:>10.2f}"
+        dpb = r["designs"] / r["backbones"] if r["backbones"] else 0.0
+        print(f"{r['arm']:<{w}}{r['designs']:>9}{r['backbones']:>11}{dpb:>8.2f}"
+              f"{r['unique_rings']:>9}{r['uniq_per_design']:>10.3f}"
               f"{r['dup_rate']:>10.3f}{r['converged']:>11}"
               f"{str(r['passed'] or '-'):>9}{rec:>10}")
+
+    if any(r["dup_passed"] != "" for r in rows):
+        print(f"\nduplicate rate, all designs vs the ones that passed:")
+        for r in rows:
+            if r["dup_passed"] == "":
+                continue
+            fold = (r["dup_passed"] / r["dup_rate"]) if r["dup_rate"] else 0.0
+            print(f"  {r['arm']:<{w}} all {r['dup_rate']:.3f}   "
+                  f"passed {r['dup_passed']:.3f}  (n={r['n_matched']})"
+                  + (f"   {fold:.1f}x concentrated by the filter"
+                     if fold > 1.2 else
+                     "   the filter does not concentrate duplicates"))
+        print("  A filter that concentrates duplicates means the convergent")
+        print("  sequences are the ones that work, so sampling changes cannot")
+        print("  prevent them -- deduplicate downstream (03f) instead.")
 
     base = rows[0]
     print(f"\nrelative to {base['arm']!r}:")
     for r in rows[1:]:
         du = (r["unique_rings"] / base["unique_rings"] - 1) * 100 \
             if base["unique_rings"] else 0.0
-        line = f"  {r['arm']:<{w}} unique rings {du:+.1f}%"
+        dd = (r["designs"] / base["designs"] - 1) * 100 if base["designs"] else 0.0
+        dpd = (r["uniq_per_design"] / base["uniq_per_design"] - 1) * 100 \
+            if base["uniq_per_design"] else 0.0
+        db = (r["backbones"] / base["backbones"] - 1) * 100 \
+            if base["backbones"] else 0.0
+        line = (f"  {r['arm']:<{w}} unique rings {du:+.1f}%  "
+                f"(designs {dd:+.1f}%, backbones producing output {db:+.1f}%, "
+                f"diversity PER DESIGN {dpd:+.1f}%)")
         if r["recovery"] != "" and base["recovery"] != "":
             dr = (r["recovery"] - base["recovery"]) * 100
-            line += f"   recovery {dr:+.1f} pp"
-            if du > 5 and dr > -1:
-                line += "   <- more diversity at no measurable cost"
-            elif du > 5:
-                line += "   <- diversity bought with quality; is the trade worth it?"
-            elif abs(du) <= 5:
+            line += f"\n  {'':<{w}} recovery {dr:+.1f} pp"
+            if abs(dpd) <= 3 and du > 5:
+                line += ("   <- the extra unique rings are extra DESIGNS, not "
+                         "more varied ones: temperature is raising the step-3 "
+                         "success rate, not the diversity")
+            elif dpd > 3 and dr > -1:
+                line += "   <- genuinely more varied sequences at no measurable cost"
+            elif dpd > 3:
+                line += "   <- more varied sequences, bought with quality"
+            else:
                 line += "   <- temperature is not the lever here"
         print(line)
     if not mets:
