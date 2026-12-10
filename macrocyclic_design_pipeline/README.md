@@ -863,9 +863,18 @@ python ${PIPE}/09_select_candidates.py -n 64 \
   --strata 4 --controls-pct 25
 ```
 
-Every metric source is optional; give what you have. Outputs `candidates.csv`,
-`candidates.fasta`, `controls.csv`, `controls.fasta` and
-`selection_params.json`.
+> **This assumes 05b was run with its own `--afcyc-csv`.** If it wasn't, the
+> five confidence metrics are absent from `consensus_hits.csv` and this command
+> ranks on the rosetta and gap axes alone. It still runs and still looks
+> normal — the only signal is a shorter `composite over` line. See
+> [below](#afcyc) for the two-flag form, and note that `--hits-tsv` is not a
+> substitute: it only fills the `pdb` column.
+
+Every metric source is optional; give what you have. **Read the `composite
+over` line in the output before trusting a ranking** — it names every axis
+actually used, and is the one place a silently missing input shows up.
+Outputs `candidates.csv`, `candidates.fasta`, `controls.csv`, `controls.fasta`
+and `selection_params.json`.
 
 **Epitope conservation (08c) is not a ranking input.** It measured how
 conserved the target epitope is in each Foldseek hit — a *sequence* proxy for
@@ -875,6 +884,8 @@ directly, so the proxy adds nothing to the composite. `--conservation-csv` is
 still accepted and ignored, so older command lines keep working, and 08c is
 still worth running as an annotation. The specificity axes in the composite are
 `gap` and `n_bound`, both from `--gap-csv`.
+
+<a name="afcyc"></a>
 
 **`--afcyc-csv` is not needed at all when `--sequences` already carries the
 metrics.** The sequences file is scanned for metric columns itself, so a

@@ -33,11 +33,26 @@ Inputs are whatever you have; each is optional except --sequences and at least
 one metric source.
 
     python 09_select_candidates.py -n 64 \\
-      --sequences        ${OUT}/06_chai_outputs/Mcl1/final_unique_sequences.csv \\
+      --sequences        ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \\
       --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \\
       --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \\
       --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \\
       --out-dir          ${OUT}/09_selection/Mcl1
+
+THAT EXAMPLE ASSUMES 05b WAS RUN WITH ITS OWN --afcyc-csv. The sequences file
+is scanned for metric columns, so a consensus_hits.csv carrying the step-4 join
+supplies ipae, rmsd, rmsd_binder, iptm and confidence_score with no extra flag.
+Without that join those five are simply absent and the composite is built from
+the rosetta and gap axes alone -- it still runs, and says so in the "composite
+over" line, which is the line to read before trusting a ranking. Either re-run
+05b with --afcyc-csv (it only re-merges the task CSVs), or pass both sources
+here, since --afcyc-csv is repeatable:
+
+      --afcyc-csv ${OUT}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv \\
+      --afcyc-csv ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \\
+
+--hits-tsv is NOT a substitute for either: it only records each design's
+structure path in the pdb column and contributes nothing to scoring.
 """
 import argparse
 import csv
