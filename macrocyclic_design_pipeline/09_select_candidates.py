@@ -351,6 +351,10 @@ def main():
           f"already started there, {len(canon) - started} rotated")
 
     # --- metrics ---------------------------------------------------------
+    SOURCE_FILE = {"rosetta": "07 rosetta_metrics.csv",
+                   "gap": "08e counter_screen_gap.csv",
+                   "conservation": "08c epitope_conservation.csv",
+                   "afcyc": "04b afcyc_filter_summary.csv"}
     sources = {"rosetta": a.rosetta_csv, "gap": a.gap_csv,
                "conservation": a.conservation_csv, "afcyc": a.afcyc_csv}
     data, used = defaultdict(dict), []
@@ -360,6 +364,8 @@ def main():
             continue
         want = [c for c, (s, _) in METRICS.items() if s == src]
         tbl, cols = read_table(Path(path), want + ["worst_paralog", "n_bound"])
+        cols = list(dict.fromkeys(cols))   # "n_bound" is both a METRIC and
+                                           # explicitly requested above
         for d, row in tbl.items():
             for c in cols:
                 if c in METRICS and row.get(c) is not None:
@@ -371,6 +377,17 @@ def main():
                     if r.get("design"):
                         extra[r["design"]]["worst_paralog"] = r.get("worst_paralog", "")
         print(f"[*] {path}: {len(tbl)} row(s), columns {cols or '(none usable)'}")
+        # A file can be a partially valid source for a stage -- step 5's
+        # consensus_hits.csv carries iptm/confidence_score/rmsd_binder but not
+        # ipae/rmsd. Without this the composite silently loses those axes and
+        # the only clue is counting names in the "composite over" line.
+        gone = [c for c in want if c not in cols]
+        if gone and cols:
+            print(f"[WARN] --{src.replace('_', '-')}-csv supplied "
+                  f"{len(cols)}/{len(want)} of the {src} metrics; missing "
+                  f"{gone}. They are absent from the composite. Check this is "
+                  f"the file you meant -- the canonical {src} source is "
+                  f"{SOURCE_FILE.get(src, 'its own stage output')}.")
     if not used:
         raise SystemExit("[FATAL] no metric columns found in any input")
 
