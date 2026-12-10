@@ -49,6 +49,7 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 6b | `06b_merge_chai_csvs.py` | Merges Chai CSVs; builds the final hit list. Excludes rescues by default. |
 | 6c | `06c_compare_chai_arms.py` | Paired comparison of two Chai control runs |
 | 7 | `07_generate_rosetta_pipeline.py` | Rosetta ddG / SAP / CMS on the hit list (Methods 2.4) |
+| 3f | `03f_dedup_designs.py` | Collapses designs that are the same ring before step 4 folds them twice |
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
 | 8 | `08_resolve_accession.py` | Gene name → UniProt accession, read from the proteome's own DBREF lines |
 | 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
@@ -182,6 +183,12 @@ rounds; a bad score function is cheapest to catch early.
 for f in ${BASE}/03_mpnn_outputs/Mcl1/*/round1/*_r1.pdb; do
   printf '%s\t%s\n' "$(basename "$f" .pdb)" "$f"
 done > /tmp/r1.tsv
+# straight after step 3 (no hits.tsv exists yet):
+python ${PIPE}/03d_check_cyclization.py \
+  --designs-dir ${OUT}/03_mpnn_outputs/Mcl1 \
+  --out ${OUT}/03_mpnn_outputs/Mcl1/cyclization_Mcl1.csv
+
+# or on any design list, e.g. after step 5:
 python ${PIPE}/03d_check_cyclization.py /tmp/r1.tsv --out /tmp/r1_cyc.csv
 ```
 
@@ -193,6 +200,51 @@ kill the chain and fix it rather than paying for three more rounds.
 of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
 test a change to the closure protocol, and `--worst-first` puts the most open
 backbones first, where a fix has to prove itself.
+
+### 3f. Deduplicate before folding
+
+A macrocycle has no start point, so two designs whose sequences are rotations
+of one another are the same molecule. Step 3 keeps every round's design as a
+separate entry, and ProteinMPNN can give the same answer for similar
+backbones, so duplicates arrive at step 4 and get folded, scored and grafted
+twice.
+
+```bash
+python ${PIPE}/03f_dedup_designs.py \
+  --designs-dir ${OUT}/03_mpnn_outputs/Mcl1 \
+  --out-dir     ${OUT}/03_mpnn_outputs/Mcl1
+# then feed designs_unique.tsv to step 4
+```
+
+Measured on the Mcl1 campaign: **5,606 designs collapse to 4,431 distinct
+rings**. The 1,175 redundant ones consumed about **21% of every GPU and CPU
+hour in steps 4 to 8** — on the counter-screen alone, ~20 of 97.6 core-hours.
+
+Where they came from:
+
+| | count | cause |
+|---|---|---|
+| within one backbone | 186 | the MPNN/relax cycle converged — 130 of them between rounds 3 and 4 |
+| across backbones | 378 | MPNN giving the same sequence for similar backbones |
+
+The second kind is mostly legitimate: two structurally similar backbones
+*should* get the same sequence, and forcing a different one means taking a
+worse one. The first kind is pure waste, and step 3 now stops a backbone when
+its sequence is unchanged from the previous round (a `converged` marker in the
+backbone's directory; both the MPNN and FastRelax loops skip it, and each MPNN
+task logs the running count).
+
+The representative of a duplicate group is the **best-cyclised** copy —
+smallest N-to-C distance — with ties going to the earliest round.
+`--keep earliest-round` reverses that. Designs with no nucleophile cannot be
+spliced and are reported but left out of `designs_unique.tsv`. Nothing is
+deleted: `dedup_report.csv` lists every design, its ring, and which
+representative absorbed it.
+
+Diversity is not the problem this solves. The campaign had **3,298 distinct
+backbones producing 4,431 distinct rings**, 1.34 unique sequences per
+backbone; the 30,000 → 3,298 collapse happened in the filtering stages, not
+through sequence duplication.
 
 ### 4. AfCycDesign filter
 

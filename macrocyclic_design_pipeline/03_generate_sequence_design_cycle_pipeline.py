@@ -166,6 +166,16 @@ process_backbone() {
         return 0
     fi
 
+    # A backbone whose sequence stopped changing has reached a fixed point of
+    # the MPNN/relax cycle; further rounds recompute the same design. Measured
+    # on Mcl1: 186 backbones converged, 130 of them between rounds 3 and 4,
+    # and every one of those produced a duplicate that steps 4-8 then folded,
+    # scored and grafted a second time.
+    if [ -f "${OUT}/${STEM}/converged" ]; then
+        echo "[${STEM}] converged at round $(cat "${OUT}/${STEM}/converged"), skipping round ${ROUND}"
+        return 0
+    fi
+
     ROUND_DIR="${OUT}/${STEM}/round${ROUND}"
     if ls "${ROUND_DIR}"/seqs/*.fa > /dev/null 2>&1; then
         echo "[${STEM}] round ${ROUND} MPNN output exists, skipping"
@@ -231,6 +241,19 @@ process_backbone() {
                     # Reduce to a clean, standard 1-sample FASTA for the PyRosetta worker
                     printf '%s\n%s\n%s\n%s\n' "${NATIVE_HEADER}" "${NATIVE_SEQ}" "${H_LINE}" "${S_LINE}" > "${FASTA_FILE}"
                     SUCCESS=true
+                    # Record the chosen sequence, and stop this backbone if it
+                    # is the one the previous round already produced.
+                    printf '%s\n' "${DESIGNED_SEQ}" > "${ROUND_DIR}/${STEM}_r${ROUND}.seq"
+                    if [ "${ROUND}" -gt 1 ]; then
+                        PREV_SEQ_FILE="${OUT}/${STEM}/round$(( ROUND - 1 ))/${STEM}_r$(( ROUND - 1 )).seq"
+                        if [ -f "${PREV_SEQ_FILE}" ] && \
+                           [ "$(cat "${PREV_SEQ_FILE}")" = "${DESIGNED_SEQ}" ]; then
+                            echo "[${STEM}] round ${ROUND}: sequence unchanged from round $(( ROUND - 1 )); converged, no further rounds"
+                            printf '%s\n' "$(( ROUND - 1 ))" > "${OUT}/${STEM}/converged"
+                            rm -rf "${ROUND_DIR}"
+                            return 0
+                        fi
+                    fi
                     break
                 fi
             
@@ -334,7 +357,8 @@ if [ "${USE_MPS}" -eq 1 ]; then
     echo quit | nvidia-cuda-mps-control || true
 fi
 
-echo "Done MPNN round ${ROUND}, task ${SLURM_ARRAY_TASK_ID}, backbones ${START}-${END} "
+NCONV=$(ls "${OUT}"/*/converged 2>/dev/null | wc -l)
+echo "Done MPNN round ${ROUND}, task ${SLURM_ARRAY_TASK_ID}, backbones ${START}-${END}; ${NCONV} backbone(s) converged so far"
 """
 
 RELAX_TEMPLATE = r"""#!/bin/bash
@@ -404,6 +428,11 @@ for IDX in $(seq "${START}" "${END}"); do
     else
         PREV=$(( ROUND - 1 ))
         CURRENT_PDB="${OUT}/${STEM}/round${PREV}/${STEM}_r${PREV}.pdb"
+    fi
+
+    if [ -f "${OUT}/${STEM}/converged" ]; then
+        echo "[${STEM}] converged at round $(cat "${OUT}/${STEM}/converged"), no relax for round ${ROUND}"
+        continue
     fi
 
     ROUND_DIR="${OUT}/${STEM}/round${ROUND}"

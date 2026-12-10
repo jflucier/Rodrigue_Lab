@@ -18,6 +18,11 @@ stage that looks at real geometry -- which is far too late to find out.
 Pure stdlib, no Rosetta: it reads coordinates straight out of the PDB, so
 scanning the whole hit list takes seconds rather than a cluster job.
 
+    # straight after step 3, before anything has been folded (no hits.tsv yet)
+    python 03d_check_cyclization.py --designs-dir <03 out>/<target> \
+                                   --out cyclization.csv
+
+    # or later, on a design list
     python 03d_check_cyclization.py <05 out>/hits.tsv --out cyclization.csv
     python 03d_check_cyclization.py <05 out>/hits.tsv --designs-csv final_consensus_hits.csv
 """
@@ -71,7 +76,13 @@ def gap_for(pdb: Path, forced=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("hits_tsv", help="<05 out>/hits.tsv: design<TAB>pdb_path")
+    ap.add_argument("hits_tsv", nargs="?", default=None,
+                    help="design<TAB>pdb_path, e.g. <05 out>/hits.tsv. Step 3 "
+                         "writes no such file -- use --designs-dir there.")
+    ap.add_argument("--designs-dir", default=None,
+                    help="step-3 output root; every <stem>/round*/<stem>_r*.pdb "
+                         "under it is a design. Use this to QC straight after "
+                         "step 3, before anything has been folded.")
     ap.add_argument("--designs-csv", default=None,
                     help="restrict to the designs listed in this CSV's 'design' column")
     ap.add_argument("--out", default="cyclization.csv")
@@ -81,7 +92,24 @@ def main():
     a = ap.parse_args()
 
     paths = {}
-    for line in Path(a.hits_tsv).read_text().splitlines():
+    if not a.hits_tsv and not a.designs_dir:
+        ap.error("give a hits.tsv, or --designs-dir for step-3 output")
+    if a.hits_tsv and a.designs_dir:
+        ap.error("give one of hits.tsv / --designs-dir, not both")
+    if a.designs_dir:
+        root = Path(a.designs_dir).resolve()
+        found = sorted(root.glob("*/round*/*_r*.pdb"))
+        if not found:
+            raise SystemExit(
+                f"[FATAL] no <stem>/round*/<stem>_r*.pdb under {root}. That is "
+                f"the layout 03_generate_sequence_design_cycle_pipeline.py "
+                f"writes; is this the right directory?")
+        pairs = [(p.stem, str(p)) for p in found]
+        print(f"[*] {len(pairs)} design(s) under {root}")
+    else:
+        pairs = None
+    for line in (Path(a.hits_tsv).read_text().splitlines() if pairs is None
+                 else [f"{d}\t{p}" for d, p in pairs]):
         if line.strip():
             d, p = line.split("\t")[:2]
             paths[d] = p
