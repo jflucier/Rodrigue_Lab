@@ -36,7 +36,6 @@ one metric source.
       --sequences        ${OUT}/06_chai_outputs/Mcl1/final_unique_sequences.csv \\
       --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \\
       --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \\
-      --conservation-csv ${OUT}/08_specificity/Mcl1/target/epitope_conservation_by_design.csv \\
       --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \\
       --out-dir          ${OUT}/09_selection/Mcl1
 """
@@ -63,7 +62,6 @@ METRICS = {
     # target with the SINGLE worst paralog; n_bound counts them. Related but
     # not redundant (r = -0.47 on the Mcl1 set), so both earn a place.
     "n_bound":             ("gap", True),
-    "worst_wpct_identical":("conservation", True),
     "ipae":                ("afcyc", True),
     "rmsd":                ("afcyc", True),
     # as written by 05b_merge_cyclicboltz_csvs.py
@@ -275,8 +273,13 @@ def main():
                     help="REPEATABLE (or comma-separated). 07b rosetta_metrics.csv")
     ap.add_argument("--gap-csv", default=None, action="append",
                     help="REPEATABLE (or comma-separated). 08e counter_screen_gap.csv")
+    # Accepted and ignored, so saved command lines keep working. 08c measured
+    # how conserved the epitope is in each homologue -- a sequence proxy for
+    # cross-reactivity. --gap-csv now carries the grafted ddG against every
+    # one of those same homologues, which measures it directly, so the proxy
+    # adds nothing. 08c itself still runs; it is just not a ranking input.
     ap.add_argument("--conservation-csv", default=None, action="append",
-                    help="REPEATABLE (or comma-separated). 08c epitope_conservation_by_design.csv")
+                    help=argparse.SUPPRESS)
     ap.add_argument("--afcyc-csv", default=None, action="append",
                     help="REPEATABLE (or comma-separated). AF-cyclic/confidence metrics. 04b afcyc_filter_summary.csv has ipae+rmsd; 05 consensus_hits.csv has rmsd_binder+iptm+confidence_score -- pass both to use all five.")
     ap.add_argument("--hits-tsv", default=None,
@@ -383,7 +386,12 @@ def main():
                             "05 consensus_hits.csv has rmsd_binder/iptm/"
                             "confidence_score. "}
     sources = {"rosetta": a.rosetta_csv, "gap": a.gap_csv,
-               "conservation": a.conservation_csv, "afcyc": a.afcyc_csv}
+               "afcyc": a.afcyc_csv}
+    if a.conservation_csv:
+        print("[*] --conservation-csv is no longer used and was ignored: "
+              "--gap-csv measures cross-reactivity directly (grafted ddG per "
+              "homologue) where 08c only proxied it by epitope identity.")
+
     data, used = defaultdict(dict), []
     extra = defaultdict(dict)
 

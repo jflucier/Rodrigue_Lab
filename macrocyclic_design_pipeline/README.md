@@ -669,7 +669,7 @@ job queue and fail.
 | output | contents |
 |---|---|
 | `epitope_conservation.csv` | one row per (design, hit): `n_epitope`, `n_identical`, `pct_identical`, `wpct_identical`, `n_contacts`, and the actual substitutions, e.g. `L213>M;R263>K` |
-| `epitope_conservation_by_design.csv` | one row per design: its worst hit, `worst_pct_identical` and `worst_wpct_identical` |
+| `epitope_conservation_by_design.csv` | one row per design: its worst hit, `worst_pct_identical` and `worst_wpct_identical`. Annotation only — **not** a step-9 ranking input (see below) |
 
 **Rank on `wpct_identical`, not `pct_identical`.** Residue counting gives a
 glancing contact the same weight as a deeply buried one, so the unweighted
@@ -855,12 +855,9 @@ ranked best to worst.
 
 ```bash
 python ${PIPE}/09_select_candidates.py -n 64 \
-  --sequences        ${OUT}/06_chai_outputs/Mcl1/final_unique_sequences.csv \
+  --sequences        ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
   --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \
-  --conservation-csv ${OUT}/08_specificity/Mcl1/target/epitope_conservation_by_design.csv \
-  --afcyc-csv        ${OUT}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv \
-  --afcyc-csv        ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --out-dir          ${OUT}/09_selection/Mcl1 \
   --strata 4 --controls-pct 25
@@ -869,6 +866,15 @@ python ${PIPE}/09_select_candidates.py -n 64 \
 Every metric source is optional; give what you have. Outputs `candidates.csv`,
 `candidates.fasta`, `controls.csv`, `controls.fasta` and
 `selection_params.json`.
+
+**Epitope conservation (08c) is not a ranking input.** It measured how
+conserved the target epitope is in each Foldseek hit — a *sequence* proxy for
+cross-reactivity. `--gap-csv` now carries the grafted Rosetta ddG against every
+one of those same homologues (`per_paralog`), which measures cross-reactivity
+directly, so the proxy adds nothing to the composite. `--conservation-csv` is
+still accepted and ignored, so older command lines keep working, and 08c is
+still worth running as an annotation. The specificity axes in the composite are
+`gap` and `n_bound`, both from `--gap-csv`.
 
 **`--afcyc-csv` is not needed at all when `--sequences` already carries the
 metrics.** The sequences file is scanned for metric columns itself, so a
@@ -1140,8 +1146,8 @@ it exists to find binders.
 #### Composite score
 
 Percentile rank per metric (0 = best), averaged. Direction is handled per
-metric: ddG, SAP, iPAE, RMSD and `worst_wpct_identical` lower-is-better; CMS
-and `gap` higher-is-better. `--weights gap=3,ddg=1,sap=0,cms=0` reweights or
+metric: ddG, SAP, iPAE, RMSD and `n_bound` lower-is-better; CMS, `gap`, iPTM
+and `confidence_score` higher-is-better. `--weights gap=3,ddg=1,sap=0,cms=0` reweights or
 drops any of them; weight 0 removes a metric entirely. Every component is
 written to `candidates.csv` so the ranking can be recomputed differently
 without rerunning anything.
