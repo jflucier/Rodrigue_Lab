@@ -218,12 +218,16 @@ behind the 378 cross-backbone duplicates: near-deterministic decoding gives
 similar backbones the same answer.
 
 ```bash
-# 1. set up the arms (one shared backbone subsample, temperature is the only difference)
+# 1. set up the arms (one shared backbone subsample, temperature is the only
+#    difference). Pass production's own step-3 options so the baseline arm IS
+#    the production configuration.
 python ${PIPE}/03g_generate_temp_sweep.py \
-  --backbones-dir ${OUT}/02_rfdiffusion_outputs/Mcl1 \
+  --backbones-dir ${OUT}/02_rfpeptides_runs_normalized/Mcl1 \
   --out-dir       ${OUT}/03g_temp_sweep/Mcl1 \
   --sif           ${PIPE}/containers/proteinmpnn.sif \
-  --n-backbones 300
+  --n-backbones 300 --n-rounds 4 \
+  --num-seq-per-temp 30 --mpnn-batch-size 10 \
+  --pass-through "--mpnn-workers 48 --chunk-size 1000 --relax-cpus 60 --queue 'gh-bio,gh-preempt-low'"
 bash ${OUT}/03g_temp_sweep/Mcl1/submit_all_arms.sh
 
 # 2. fold each arm with step 4 as usual, then compare
@@ -236,6 +240,27 @@ python ${PIPE}/03h_compare_temp_arms.py \
   --metrics hot=<04 out>/hot/afcyc_filter_summary.csv \
   --metric-col ipae --metric-max 0.23
 ```
+
+**The sampling budget is equalised across arms.** Arms have different numbers
+of temperatures, so a fixed `--num-seq-per-temp` would give them different
+total sample counts — at 30 per temperature the 8-temperature baseline draws
+240 and a 4-temperature arm 120. The arm drawing fewer satisfies the
+one-serine constraint less often for a reason that has nothing to do with
+temperature. 03g therefore scales each arm to the first arm's total, rounded to
+the nearest multiple of `--mpnn-batch-size` (which step 3 requires to divide the
+per-temperature count), prints the arithmetic, and warns when the batch size
+makes the budget unreachable by more than 15%:
+
+```
+[*] equal sampling budget, from arm 'baseline': 8 temps x 30 = 240 samples
+      baseline   8 temp(s) x  30 =  240
+      warm       5 temp(s) x  50 =  250   [+10 vs budget]
+      hot        4 temp(s) x  60 =  240
+```
+
+`--no-equal-budget` gives every arm the same per-temperature count instead.
+300 backbones makes a generous budget cheap, so 20–30 per temperature is
+reasonable here even though production uses 10.
 
 Default arms: `baseline` is step 3's own list, `warm` is `0.05 0.08 0.10 0.15
 0.20`, `hot` is `0.15 0.20 0.25 0.30`. Override with `--arm NAME=TEMPS`; an arm

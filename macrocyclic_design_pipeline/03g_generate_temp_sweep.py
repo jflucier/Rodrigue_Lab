@@ -33,6 +33,7 @@ fraction of a campaign, and the only way to know whether uniqueness is free.
 import argparse
 import json
 import os
+import shlex
 import random
 import subprocess
 import sys
@@ -64,10 +65,25 @@ def main():
                     help="override the arms, e.g. --arm cold='0.0001 0.05' "
                          "--arm hot='0.2 0.3'. Repeatable.")
     ap.add_argument("--n-rounds", type=int, default=4)
-    ap.add_argument("--num-seq-per-temp", type=int, default=20)
+    ap.add_argument("--num-seq-per-temp", type=int, default=20,
+                    help="samples per temperature for the FIRST arm. With "
+                         "--equal-budget the other arms get whatever value "
+                         "gives them the same TOTAL.")
+    ap.add_argument("--mpnn-batch-size", type=int, default=1,
+                    help="passed to step 3, which requires it to divide "
+                         "--num-seq-per-temp; the budget arithmetic respects that")
+    ap.add_argument("--no-equal-budget", action="store_true",
+                    help="let every arm use --num-seq-per-temp as given. Off by "
+                         "default because arms have different numbers of "
+                         "temperatures: at 10 per temperature an 8-temperature "
+                         "arm draws 80 samples and a 4-temperature arm 40, so "
+                         "the hotter arm would satisfy the one-serine "
+                         "constraint less often for a reason that has nothing "
+                         "to do with temperature.")
     ap.add_argument("--pass-through", default="",
-                    help="extra arguments handed to every step-3 generator "
-                         "verbatim, e.g. \"--queue gh-bio --chunk-size 50\"")
+                    help="extra arguments handed to every step-3 generator, "
+                         "split with shell quoting rules, e.g. "
+                         "--pass-through \"--mpnn-workers 48 --queue \'a,b\'\"")
     ap.add_argument("--submit", action="store_true")
     a = ap.parse_args()
 
@@ -96,6 +112,41 @@ def main():
             print(f"[WARN] arm {name!r}: {min(vals)} is not first in the list. "
                   f"Step 3 takes the first acceptable sample, so the arm is "
                   f"really sampling at {vals[0]}, not {min(vals)}.")
+
+    # Equalise the sampling budget across arms.
+    first = next(iter(arms))
+    n_first = len(arms[first].split())
+    budget = n_first * a.num_seq_per_temp
+    nseq = {}
+    for name, temps in arms.items():
+        nt = len(temps.split())
+        if a.no_equal_budget:
+            nseq[name] = a.num_seq_per_temp
+            continue
+        b = max(1, a.mpnn_batch_size)
+        # Round to the NEAREST multiple of the batch size, not down: step 3
+        # requires batch | nseq, and flooring can halve an arm's budget.
+        want = max(b, int(round(budget / nt / b)) * b)
+        nseq[name] = want
+    if not a.no_equal_budget:
+        print(f"[*] equal sampling budget, from arm {first!r}: "
+              f"{n_first} temps x {a.num_seq_per_temp} = {budget} samples")
+        for name, temps in arms.items():
+            nt = len(temps.split())
+            tot = nt * nseq[name]
+            flag = "" if tot == budget else f"   [{tot - budget:+d} vs budget]"
+            print(f"      {name:<10} {nt} temp(s) x {nseq[name]:>3} = {tot:>4}{flag}")
+        off = [(n, len(t.split()) * nseq[n] - budget) for n, t in arms.items()]
+        worst = max(abs(d) for _n, d in off)
+        if worst > 0.15 * budget:
+            b = max(1, a.mpnn_batch_size)
+            print(f"[WARN] the closest reachable budget is {worst} sample(s) off "
+                  f"for some arm, because --mpnn-batch-size {b} must divide the "
+                  f"per-temperature count. An arm that draws fewer samples "
+                  f"satisfies the one-serine constraint less often for a reason "
+                  f"unrelated to temperature. A smaller --mpnn-batch-size gives "
+                  f"finer granularity, or pick arms whose temperature counts "
+                  f"divide {budget // b}.")
 
     # One subsample, shared by every arm, so temperature is the only difference.
     pdbs = sorted(p for p in src.glob("*.pdb"))
@@ -127,9 +178,11 @@ def main():
                "--out-dir", str(arm_out),
                "--sif", str(Path(a.sif).resolve()),
                "--n-rounds", str(a.n_rounds),
-               "--num-seq-per-temp", str(a.num_seq_per_temp),
-               "--mpnn-temps", temps] + a.pass_through.split()
-        print(f"\n[*] arm {name!r}: temps {temps}")
+               "--num-seq-per-temp", str(nseq[name]),
+               "--mpnn-batch-size", str(a.mpnn_batch_size),
+               "--mpnn-temps", temps] + shlex.split(a.pass_through)
+        print(f"\n[*] arm {name!r}: temps {temps}  "
+              f"({nseq[name]} per temp)")
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             print(r.stdout[-2000:])
@@ -150,7 +203,9 @@ def main():
     (out / "sweep_params.json").write_text(json.dumps(
         {"backbones_dir": str(src), "n_backbones": n, "seed": a.seed,
          "arms": arms, "n_rounds": a.n_rounds,
-         "num_seq_per_temp": a.num_seq_per_temp}, indent=2) + "\n")
+         "num_seq_per_temp": nseq, "mpnn_batch_size": a.mpnn_batch_size,
+         "equal_budget": not a.no_equal_budget,
+         "pass_through": a.pass_through}, indent=2) + "\n")
 
     print("\n" + "=" * 70)
     print(f"{len(arms)} arm(s), {n} shared backbone(s), {a.n_rounds} round(s)")
