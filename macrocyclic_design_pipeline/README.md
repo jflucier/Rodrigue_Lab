@@ -870,17 +870,17 @@ Every metric source is optional; give what you have. Outputs `candidates.csv`,
 `candidates.fasta`, `controls.csv`, `controls.fasta` and
 `selection_params.json`.
 
-**One `--afcyc-csv` is enough if 05b was run with its own `--afcyc-csv`** —
-the consensus file then already carries `ipae_afcyc` and `rmsd_afcyc_vs_input`
-alongside CyclicBoltz1's `rmsd_binder`, `iptm` and `confidence_score`, and all
-five confidence metrics reach the composite from one file:
+**`--afcyc-csv` is not needed at all when `--sequences` already carries the
+metrics.** The sequences file is scanned for metric columns itself, so a
+`consensus_hits.csv` built by 05b with its own `--afcyc-csv` supplies all five
+confidence metrics with no extra flag. The run prints which columns it picked
+up, and a closing line naming any metric no input supplied.
 
-```bash
-  --afcyc-csv ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
-```
+An explicit `--*-csv` always wins over the sequences file, and says so when it
+shadows a column.
 
-For a consensus file built **before** that flag existed, the five metrics are
-split across two files and you pass both:
+For a consensus file built **before** 05b gained that flag, `ipae` and `rmsd`
+are simply missing from it; pass the step-4 file alongside:
 
 | file | supplies |
 |---|---|
@@ -888,10 +888,8 @@ split across two files and you pass both:
 | `05 consensus_hits.csv` | `rmsd_binder`, `iptm`, `confidence_score` |
 
 All four metric flags are repeatable and also accept a comma-separated list.
-Passing only one of a split pair silently costs you the other's axes, so the
-run prints the columns each file supplied and warns naming any of a stage's
-metrics that no file provided. Re-running 05b is cheaper than remembering
-this — it only re-merges the task CSVs.
+Re-running 05b with `--afcyc-csv` is cheaper than remembering any of this — it
+only re-merges the task CSVs, and then step 9 needs no afcyc flag.
 
 The two files are not interchangeable where names overlap: `consensus_hits.csv`
 holds step-5 **consensus** values (it has `ref_source` and `agree` columns),

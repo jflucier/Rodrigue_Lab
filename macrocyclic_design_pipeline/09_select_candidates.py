@@ -385,6 +385,25 @@ def main():
                "conservation": a.conservation_csv, "afcyc": a.afcyc_csv}
     data, used = defaultdict(dict), []
     extra = defaultdict(dict)
+
+    # The sequences file is scanned for metrics too. Since 05b joins step 4
+    # into consensus_hits.csv, that single file can carry every confidence
+    # metric -- and making the user name it twice is what produced quietly
+    # half-populated composites before. Explicit --*-csv flags override this,
+    # because they are read afterwards.
+    seq_tbl, seq_cols, seq_alias = read_table(
+        Path(a.sequences), list(METRICS) + ["worst_paralog", "n_bound"])
+    seq_cols = [c for c in seq_cols if c in METRICS]
+    if seq_cols:
+        shown = [f"{c} (from {seq_alias[c]})" if c in seq_alias else c
+                 for c in seq_cols]
+        print(f"[*] {a.sequences}: metric column(s) found in the sequences "
+              f"file, used unless a --*-csv overrides them: {shown}")
+        for d, row in seq_tbl.items():
+            for c in seq_cols:
+                if row.get(c) is not None:
+                    data[d][c] = row[c]
+        used += seq_cols
     for src, paths in sources.items():
         if not paths:
             continue
@@ -404,6 +423,8 @@ def main():
                 for c in cols:
                     if c in METRICS and row.get(c) is not None:
                         data[d][c] = row[c]
+            shadow = [c for c in cols
+                      if c in METRICS and c in seq_cols and c not in got]
             got += [c for c in cols if c in METRICS and c not in got]
             if src == "gap":
                 with open(path, newline="") as fh:
@@ -414,6 +435,9 @@ def main():
                      for c in cols]
             print(f"[*] {path}: {len(tbl)} row(s), "
                   f"columns {shown or '(none usable)'}")
+            if shadow:
+                print(f"[*]   {shadow} taken from here, not from the "
+                      f"sequences file, which also supplied them")
             if dup:
                 print(f"[WARN] {dup} also came from an earlier --{src}-csv "
                       f"file; this file's values win.")
@@ -422,7 +446,10 @@ def main():
         # consensus_hits.csv carries iptm/confidence_score/rmsd_binder but not
         # ipae/rmsd. Without this the composite silently loses those axes and
         # the only clue is counting names in the "composite over" line.
-        gone = [c for c in want if c not in got]
+        # A metric the sequences file already supplied is in the composite,
+        # whatever this particular file lacks -- warning about it would send
+        # the user hunting for a column they already have.
+        gone = [c for c in want if c not in got and c not in seq_cols]
         if gone and got:
             print(f"[WARN] --{src.replace('_', '-')}-csv supplied "
                   f"{len(got)}/{len(want)} of the {src} metrics; missing "
@@ -431,6 +458,9 @@ def main():
                   f"again with the file holding the rest.")
     if not used:
         raise SystemExit("[FATAL] no metric columns found in any input")
+    absent = [c for c in METRICS if c not in used]
+    if absent:
+        print(f"[*] not in the composite (no input supplied them): {absent}")
 
     designs = [d for d in canon if d in data and len(data[d]) >= a.min_metrics]
     # The specificity gate applies to CANDIDATES. A matched negative is a
