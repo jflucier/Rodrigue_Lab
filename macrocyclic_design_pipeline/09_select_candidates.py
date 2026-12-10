@@ -116,6 +116,7 @@ def read_table(path, want):
             if d:
                 out[d] = {k: fnum(r[src]) for k, src in pick.items()}
     aliased = {k: v for k, v in pick.items() if k != v}
+    read_table.last_fieldnames = fn
     return out, cols, aliased
 
 
@@ -435,6 +436,21 @@ def main():
                      for c in cols]
             print(f"[*] {path}: {len(tbl)} row(s), "
                   f"columns {shown or '(none usable)'}")
+            if not cols:
+                # "(none usable)" on its own sends people looking for a broken
+                # path or a bad join. Nearly always the file is simply from an
+                # older run of that stage and the column was renamed.
+                have = [c for c in read_table.last_fieldnames if c != "design"]
+                print(f"[WARN] none of {want} are in this file. It has: "
+                      f"{have[:12]}{' ...' if len(have) > 12 else ''}")
+                near = [c for c in have
+                        if any(k.split('_')[-1] == c.split('_')[-1]
+                               for k in want)]
+                if near:
+                    print(f"[WARN] {near} look(s) related but is not the same "
+                          f"metric -- this file is probably from an older run "
+                          f"of that stage. Re-run it rather than renaming the "
+                          f"column: the values differ, not just the name.")
             if shadow:
                 print(f"[*]   {shadow} taken from here, not from the "
                       f"sequences file, which also supplied them")
