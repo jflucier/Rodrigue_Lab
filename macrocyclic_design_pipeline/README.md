@@ -53,6 +53,7 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 8 | `08_resolve_accession.py` | Gene name → UniProt accession, read from the proteome's own DBREF lines |
 | 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
 | 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
+| 9 | `09_select_candidates.py` | Ser+1 canonicalisation, clustering, composite ranking, diversity-aware selection of N candidates |
 | 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
 | 8c | `08c_epitope_conservation.py` | Worker: per design, how much of its epitope is conserved in each step-8 hit |
 | 8d | `08d_generate_counter_pipeline.py` | Writes the SLURM job for the grafting (one job, forked workers) |
@@ -353,15 +354,22 @@ campaign, because every design binds the same epitope on the same target.
 # proteome: AlphaFold DB bulk download, e.g.
 #   https://ftp.ebi.ac.uk/pub/databases/alphafold/latest/UP000000625_83333_ECOLI_v6.tar
 # the target's own accession, read from the proteome's DBREF lines
-X=$(python ${PIPE}/08_resolve_accession.py \
-      --proteome-dir ${OUT}/genome/human_UP000005640 --name Mcl1)
+G=${OUT}/genome/human_UP000005640     # proteome of the organism designs act in
+
+# the target's own accession, read from the proteome's DBREF lines.
+# Guard it: an empty ${X} leaves a bare --exclude, which argparse accepts as an
+# empty list -- the run then proceeds WITHOUT excluding the target, which makes
+# it its own top hit at TM 1.0 and corrupts every number after it.
+X=$(python ${PIPE}/08_resolve_accession.py --proteome-dir ${G} --name Mcl1) || exit 1
+[ -n "${X}" ] || { echo "FATAL: no accession resolved"; exit 1; }
+echo "excluding: ${X}"
 
 python ${PIPE}/08_generate_specificity_pipeline.py \
   --hits-tsv ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
-  --proteome-dir ${OUT}/genome/ecoli_UP000000625 \
+  --proteome-dir ${G} \
   --out-dir ${OUT}/08_specificity/Mcl1 \
   --sif ${PIPE}/containers/foldseek_gh200.sif \
-  --exclude Q07820                      # the target's own accession
+  --exclude ${X}
 bash ${OUT}/08_specificity/Mcl1/target/submit_specificity.sh
 cat ${OUT}/08_specificity/Mcl1/target/specificity.csv
 ```
@@ -457,9 +465,8 @@ identity in the hit.
 python ${PIPE}/08c_generate_conservation_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \
-  --out-dir       ${OUT}/08_specificity/Mcl1/target \
-  --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_selection.csv \
-  --exclude Q07820
+  --out-dir       ${OUT}/08_specificity/Mcl1 \
+  --exclude ${X}
 bash ${OUT}/08_specificity/Mcl1/target/submit_conservation.sh
 ```
 
@@ -525,10 +532,10 @@ with the code you already validated on the target.
 python ${PIPE}/08d_generate_counter_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \
-  --proteome-dir  ${OUT}/genome/human_UP000005640 \
+  --proteome-dir  ${G} \
   --designs-csv   ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
   --out-dir       ${OUT}/08_specificity/Mcl1 \
-  --exclude Q07820 --workers 8
+  --exclude ${X} --workers 24
 bash ${OUT}/08_specificity/Mcl1/counter/submit_graft.sh
 
 # 2. score the grafts with step 7, unmodified (08d prints this command,
@@ -650,6 +657,214 @@ Needs numpy (for the Kabsch fit), so pass `--sif` if your compute nodes lack it.
 alignment in minutes, so delete them once step 7 has scored them. Raise step 7's
 `--chunk-size` (1000 rather than the default 200) so 67k complexes become ~67
 array tasks instead of ~337 — per-task PyRosetta startup is the only fixed cost.
+
+### 9. Candidate selection
+
+The one stage that decides. Joins everything steps 4-8 annotated, canonicalises
+each macrocycle to the intein's +1 nucleophile, clusters, and selects N designs
+ranked best to worst.
+
+```bash
+python ${PIPE}/09_select_candidates.py -n 64 \
+  --sequences        ${OUT}/06_chai_outputs/Mcl1/final_unique_sequences.csv \
+  --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
+  --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \
+  --conservation-csv ${OUT}/08_specificity/Mcl1/target/epitope_conservation_by_design.csv \
+  --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --out-dir          ${OUT}/09_selection/Mcl1 \
+  --strata 4 --controls-pct 25
+```
+
+Every metric source is optional; give what you have. Outputs
+`candidates.csv` (ranked, with every input metric, cluster id, stratum) and
+`candidates.fasta` (ready to order, Ser+1 first).
+
+#### Ser+1
+
+CfaGEP and Gp41-1 splice onto a +1 nucleophile, so every ordered sequence must
+start with the ring's Ser. A macrocycle has no inherent start, so this is a
+**rotation, not a filter** — and it must happen before deduplication.
+
+Measured on the Mcl1 set: every design carries **exactly one** Ser (step 3
+enforces it), so the rotation is unambiguous, but only **479/4,885 already
+start there**. Rotating first collapses **818** duplicate designs where a plain
+string comparison finds 589 — the extra 229 are the same ring written from a
+different start point, which would otherwise occupy two wells each.
+
+`--nucleophile` takes C or T for other inteins.
+
+#### The −1 residue (`minus1`) is confounded by accident
+
+A macrocycle is a ring, so it has no beginning. Making it with an intein means
+opening the ring, and the intein dictates where: at the Ser, which must be +1.
+Whatever preceded that Ser in the ring therefore becomes the **last** residue of
+the linear peptide, sitting at the junction the intein ligates:
+
+```
+ring:    ...V-G-A-[S]-K-P-D...      Ser is the forced opening point
+opened:  S K P D V V H R Y I G A    -> minus1 = A
+                               ^ the N-extein junction residue
+```
+
+Nobody chose it — RFdiffusion did, by where it placed the Ser. It is a known
+splicing determinant and far from uniform:
+
+| −1 residue | G | Y | I | K | V | E | L | 10 others |
+|---|---|---|---|---|---|---|---|---|
+| share | 28.0% | 14.7% | 9.6% | 9.0% | 8.5% | 7.9% | 7.5% | ≤4.2% each |
+
+Left alone, a quarter of any selection is glycine at −1 and a dead well cannot
+be told apart from a badly-splicing junction. `--balance minus1` is therefore
+**on by default**; it spreads the selection over the junction residue, which
+also yields junction-preference data from the same experiment.
+
+#### Why not just take the top N
+
+The top of a design list is near-duplicates — a few backbones resampled with
+one or two substitutions and almost no predictor variance. Selection is
+therefore **best-in-cluster**: designs are clustered at `--seq-identity`
+(default 0.8, within a length), and `--max-per-cluster` (default 1) caps how
+many of a cluster can be taken.
+
+#### `--strata`: sampling across the score range
+
+`--strata N` splits the ranked list into N equal contiguous bands and takes an
+equal share from each, instead of taking the best N overall. With `-n 64
+--strata 4` over 4,431 distinct designs:
+
+```
+ranked list       band 1         band 2          band 3          band 4
+(best -> worst) [ 1..1108 ]  [ 1109..2216 ]  [ 2217..3324 ]  [ 3325..4431 ]
+                     |             |               |               |
+ 16 taken from each: 16            16              16              16
+```
+
+Band 1 is still best-in-cluster from the top quarter, so the best designs are
+kept. The other 48 wells deliberately test designs the pipeline rates
+progressively worse.
+
+**Why.** If all 64 come from the top and the plate comes back dead, nothing has
+been learned: "the scores are meaningless" and "the scores are right and this
+family is bad" look identical. With a spread the predictions are testable — a
+hit rate that falls from band 1 to band 4 says the scoring works and can be
+trusted harder next round; a flat rate says it does not, before another
+campaign is built on it. The `stratum` column in `candidates.csv` is what the
+hit rate gets regressed against.
+
+**Choosing N.** Set it from `-n`, not from the size of the pool. What matters
+is designs per band, `n / strata`, because that is the sample size behind
+"did band 1 beat band 4?".
+
+| `-n` | `--strata` | per band |
+|---|---|---|
+| 16–24 | 2 | 8–12 |
+| 32–48 | 3 | 11–16 |
+| 48–96 | **4** | 12–24 |
+| 96+ | 4–6 | 16–24 |
+
+Aim for 12–20 per band and never go below ~8: with 5 per band, two hits versus
+one is noise. `--strata 4` is a sound default for anything in the 48–96 range.
+
+The pool size only decides whether each band holds enough distinct clusters to
+fill its quota. On the Mcl1 set — 5,606 designs → 4,431 distinct rings → 2,554
+clusters — a quarter-band holds ~640 clusters for 16 picks, a 40× margin. If a
+band ever runs short the cluster cap is relaxed to fill it, visible as
+`selected X/N ... in Y cluster(s)` with Y well below N.
+
+**It can be inert, and that is informative.** On the Mcl1 data `--strata`
+barely changes the selection, because `--max-per-cluster 1` already forces the
+picks deep into the ranked list — even `--strata 1` reaches the 67th percentile
+of the composite:
+
+| | composite range | ddG | clusters |
+|---|---|---|---|
+| `--strata 1` | 0.096–0.669 | −61.5…−37.1 | 58 |
+| `--strata 4` | 0.096–0.669 | −61.5…−36.0 | 63 |
+| `--strata 8` | 0.096–0.699 | −62.6…−37.6 | 63 |
+
+The top of that list is the near-duplicate pile-up, so the cluster cap is
+already doing the stratification. It would matter more with a higher
+`--max-per-cluster`, or on a less redundant campaign — so keep it rather than
+assume it is always inert.
+
+#### Off-target engagement: `n_bound` and `--max-n-bound`
+
+`gap` compares the target with the **single worst** paralog. `n_bound` (from
+08e) counts how many off-targets the design engages at all. They are related
+but not redundant — Pearson r = −0.47 on the Mcl1 set — so both are in the
+composite, and `--max-n-bound K` additionally gates on the count *before*
+ranking.
+
+Mcl1 control, 5,606 designs against 12 relatives:
+
+| paralogs bound (ddG < −20) | designs | cumulative |
+|---|---|---|
+| 0 | 396 | 7.1% |
+| 1 | 1,049 | 25.8% |
+| 2 | 1,633 | 54.9% |
+| 3+ | 2,528 | 100% |
+
+With `-n 64 --strata 4`:
+
+| | mean n_bound | gap range | ddG range | clusters |
+|---|---|---|---|---|
+| no gate | 2.4 | 9.2–40.8 | −61.5…−34.8 | 64 |
+| `--max-n-bound 1` | 0.6 | 14.6–42.0 | −61.5…−36.0 | 63 |
+| `--max-n-bound 0` | 0.0 | 16.0–39.3 | −57.0…−34.2 | 63 |
+
+`--max-n-bound 1` is free: same ddG range, same clusters, better gap range than
+no gate. `0` leaves only 396 designs to pick from and the best ddG slips to
+−57. As one of eight equally-weighted composite terms `n_bound` barely moves
+the selection on its own (2.4 vs a 2.3 population mean) — gate on it, or raise
+its weight with `--weights n_bound=4`.
+
+#### Controls (separate file)
+
+`--controls-pct P` generates `round(N x P/100)` controls into **their own**
+`controls.csv` / `controls.fasta`. They are extra entries, not carved out of
+`-n`: candidates are the result, controls are plate design, and mixing them
+invites a control being reported as a hit.
+
+| type | what it is | controls for |
+|---|---|---|
+| `scramble` | the candidate's own composition reordered, nucleophile held at +1 | sequence ORDER — matched by construction |
+| `negative` | a real design predicted not to bind, as close in sequence to the parent as the low-scoring pool allows | the design being a binder at all |
+
+Both carry `parent` (the candidate they derive from), `identity_to_parent` and
+a `note`. **Read the identity.** A negative at 0.7 identity isolates a few
+substitutions; one at 0.15 is a generic non-binder and the `note` says
+`UNMATCHED`, with a `[WARN]` when the median is below 0.35. In that case the
+low-scoring pool simply holds nothing closer — widen it with `--neg-quantile`,
+or rely on scrambles, which are matched by definition. `--neg-min-identity`
+refuses weak matches outright instead of labelling them.
+
+`--seed` makes the scrambles reproducible.
+
+#### `--mode dopt`
+
+Best-in-cluster answers "which designs score well". D-optimal answers "which
+set tells me most about **why**": it greedily maximises the determinant of the
+information matrix over the metric values, length and junction residue, so the
+chosen set spreads across the feature space and each feature's effect becomes
+estimable. On the synthetic set, `-n 20`:
+
+| mode | ddG range | gap range |
+|---|---|---|
+| `cluster`, `--strata 1` | −72.1 to −56.7 | 16.7 to 33.8 |
+| `cluster`, `--strata 4` | −72.1 to −28.8 | 8.7 to 33.8 |
+| `dopt` | −72.1 to −23.1 | 5.5 to 39.6 |
+
+Needs numpy. Use it when the plate exists to learn a rule; use `cluster` when
+it exists to find binders.
+
+#### Composite score
+
+Percentile rank per metric (0 = best), averaged. Direction is handled per
+metric: ddG, SAP, iPAE, RMSD and `worst_wpct_identical` lower-is-better; CMS
+and `gap` higher-is-better. `--weights gap=3,ddg=1,sap=0,cms=0` reweights or
+drops any of them; weight 0 removes a metric entirely. Every component is
+written to `candidates.csv` so the ranking can be recomputed differently
+without rerunning anything.
 
 ### Wall-time reporting (any stage)
 
