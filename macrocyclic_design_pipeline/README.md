@@ -675,9 +675,49 @@ python ${PIPE}/09_select_candidates.py -n 64 \
   --strata 4 --controls-pct 25
 ```
 
-Every metric source is optional; give what you have. Outputs
-`candidates.csv` (ranked, with every input metric, cluster id, stratum) and
-`candidates.fasta` (ready to order, Ser+1 first).
+Every metric source is optional; give what you have. Outputs `candidates.csv`,
+`candidates.fasta`, `controls.csv`, `controls.fasta` and
+`selection_params.json`.
+
+#### `candidates.csv` columns
+
+| column | meaning |
+|---|---|
+| `rank` | 1 = best composite. The file is ordered by it. |
+| `design` | design id, as it appears everywhere upstream |
+| `sequence` | **what to order**: canonicalised so the intein's +1 residue is first |
+| `length` | residues in the ring |
+| `minus1` | last residue of `sequence` — the N-extein junction (see below) |
+| `composite` | 0 = best. Mean percentile rank across the metrics; see *Composite score*. |
+| `stratum` | which score band it came from, 1 = best. Regress hit rate against this. |
+| `cluster` | id of its sequence cluster — the design that leads that cluster |
+| `cluster_size` | how many designs are in it. Large = a heavily resampled motif. |
+| `ddg` | Rosetta interface ΔΔG, kcal/mol, from step 7. More negative = tighter. |
+| `sap` | spatial aggregation propensity of the macrocycle. Lower = less sticky. |
+| `cms` | contact molecular surface, Å². Higher = more interface buried. |
+| `gap` | `ddG(worst paralog) − ddG(target)` from 8e. Higher = more selective. |
+| `n_bound` | off-targets bound at ddG < −20, of those screened. Lower = cleaner. |
+| `worst_paralog` | which relative it binds best — its specific liability |
+| `iptm`, `confidence_score`, `rmsd_binder` | AlphaFold/Boltz confidence and pose agreement from step 5 |
+| `pdb` | path to the design model. **Empty unless `--hits-tsv` is given.** |
+
+Only the metrics you supplied appear. Every component is written out, so the
+ranking can be recomputed with different weights without rerunning anything.
+
+#### `controls.csv` columns
+
+| column | meaning |
+|---|---|
+| `id` | `neg_001` / `scr_001`, so a control is never mistaken for a candidate |
+| `type` | `negative` or `scramble` |
+| `parent` | the candidate this control is paired with. Always set. |
+| `design` | for a negative, the real design used. Empty for a scramble, which is synthetic. |
+| `sequence` | what to order |
+| `length`, `minus1` | as above |
+| `minus1_match` | does it keep the parent's junction residue? See below. |
+| `identity_to_parent` | fraction of identical positions. **Read this** — it says how matched the control really is. |
+| `composite` | the negative's own composite score. Empty for scrambles. |
+| `note` | plain-language description, including `matched` / `partially matched` / `UNMATCHED` for negatives |
 
 #### Ser+1
 
@@ -829,6 +869,29 @@ invites a control being reported as a hit.
 |---|---|---|
 | `scramble` | the candidate's own composition reordered, nucleophile held at +1 | sequence ORDER — matched by construction |
 | `negative` | a real design predicted not to bind, as close in sequence to the parent as the low-scoring pool allows | the design being a binder at all |
+
+**Candidates spread the junction residue; controls match it.** The two goals
+are opposite. Candidates vary `minus1` so the junction's effect can be learned.
+A control exists to isolate one variable, so it should keep its parent's
+junction — otherwise a dead well could be a splicing failure rather than
+evidence about binding, which is the very confound `--balance minus1` exists to
+remove, reintroduced inside the control pair.
+
+So scrambles hold **both** ends: the +1 nucleophile and the parent's −1
+residue, shuffling only the interior (`--scramble-free-minus1` disables).
+Negatives trade junction against family membership, since insisting on the
+junction drags identity to zero and a negative at 0.0 identity is not a matched
+control at all. `--neg-minus1-bonus` (default 0.15) sets the exchange rate, in
+units of sequence identity:
+
+| `--neg-minus1-bonus` | identity to parent (median) | junction matched |
+|---|---|---|
+| 0 | 0.33 | 2/8 |
+| **0.15** | **0.33** | **5/8** |
+| 0.5 | 0.23 | 8/8 |
+
+0.15 buys junction matches for free; 0.5 starts paying for them with family
+membership.
 
 Both carry `parent` (the candidate they derive from), `identity_to_parent` and
 a `note`. **Read the identity.** A negative at 0.7 identity isolates a few

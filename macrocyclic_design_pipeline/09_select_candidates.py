@@ -214,18 +214,27 @@ def d_optimal(features, n, seed_idx=()):
     return chosen
 
 
-def make_scramble(seq, rng, forbidden, tries=50):
-    """Reorder a sequence, keeping length, composition and the +1 residue.
+def make_scramble(seq, rng, forbidden, fix_minus1=True, tries=50):
+    """Reorder a sequence, keeping length, composition and BOTH junctions.
 
     A generic scramble controls for "is it a peptide". Scrambling the
     candidate's OWN composition controls for composition, so a difference
-    between the two is about order -- which is the thing the design claims to
-    have got right.
+    between the two is about order -- the thing the design claims to have got
+    right.
+
+    Both ends are held, not just +1. The residue at -1 is the N-extein
+    junction and affects splicing, so letting the shuffle move it means a dead
+    scramble could be a splicing failure rather than evidence that order
+    matters. Holding it costs two positions of shuffle space and removes the
+    confound.
     """
-    head, tail = seq[0], list(seq[1:])
+    if fix_minus1 and len(seq) >= 4:
+        head, tail, mid = seq[0], seq[-1], list(seq[1:-1])
+    else:
+        head, tail, mid = seq[0], "", list(seq[1:])
     for _ in range(tries):
-        rng.shuffle(tail)
-        cand = head + "".join(tail)
+        rng.shuffle(mid)
+        cand = head + "".join(mid) + tail
         if cand != seq and cand not in forbidden:
             return cand
     return None
@@ -284,12 +293,22 @@ def main():
     ap.add_argument("--neg-quantile", type=float, default=0.8,
                     help="a matched negative must sit in the worst (1 - this) "
                          "fraction of the composite")
+    ap.add_argument("--neg-minus1-bonus", type=float, default=0.15,
+                    help="how much a matching -1 residue is worth, in units of "
+                         "sequence identity, when choosing a negative. 0.15 "
+                         "means a junction match beats 15 percentage points of "
+                         "identity. 0 ignores the junction; a large value "
+                         "insists on it and drives identity to zero.")
     ap.add_argument("--neg-min-identity", type=float, default=0.0,
                     help="refuse a negative less similar than this to its "
                          "parent. 0 (default) takes the closest available and "
                          "labels how close it actually was -- a negative at low "
                          "identity is a generic non-binder, not a matched "
                          "control, and the CSV says so.")
+    ap.add_argument("--scramble-free-minus1", action="store_true",
+                    help="let the scramble move the -1 residue. Off by default: "
+                         "holding the parent's junction keeps the control a test "
+                         "of sequence ORDER rather than of splicing.")
     ap.add_argument("--seed", type=int, default=0,
                     help="seed for scramble shuffling, so a plate is reproducible")
     ap.add_argument("--max-n-bound", type=int, default=None,
@@ -520,8 +539,20 @@ def main():
     if a.hits_tsv:
         for line in Path(a.hits_tsv).read_text().splitlines():
             p = line.rstrip("\n").split("\t")
-            if len(p) >= 2:
+            if len(p) >= 2 and p[0] != "design":
                 paths[p[0]] = p[1]
+        hit = sum(1 for d in picked if d in paths)
+        if not hit:
+            print(f"[WARN] --hits-tsv {a.hits_tsv} matched none of the selected "
+                  f"designs, so the pdb column is empty. Is it the right file? "
+                  f"It should be design<TAB>path, one line per design.")
+        elif hit < len(picked):
+            print(f"[WARN] --hits-tsv covers {hit}/{len(picked)} selected "
+                  f"design(s); the rest have no pdb path.")
+    else:
+        print("[*] no --hits-tsv given, so the pdb column will be empty. Pass "
+              "05_cyclicboltz_outputs/<target>/hits.tsv to record where each "
+              "selected design's structure is.")
     cols = (["rank", "design", "sequence", "length", "minus1", "composite",
              "stratum", "cluster", "cluster_size"] + sorted(w)
             + ["worst_paralog", "pdb"])
@@ -572,13 +603,23 @@ def main():
             for parent in picked:                     # cycle through candidates
                 if made >= per["negative"]:
                     break
-                best, bid = None, -1.0
+                # Prefer a negative with the parent's own -1 residue: the
+                # junction affects splicing, so letting it differ confounds
+                # "does not bind" with "does not splice" inside the one
+                # comparison the control exists to make.
+                pm = canon[parent][-1]
+                best, bid, bkey = None, -1.0, -1.0
                 for d in pool:
                     if d in used_neg:
                         continue
                     sim = identity(canon[parent], canon[d])
-                    if sim > bid:
-                        best, bid = d, sim
+                    # Both matter, so trade them rather than ordering them.
+                    # Insisting on the junction first drags identity to zero:
+                    # the control stops being matched at all, which is worse
+                    # than a junction mismatch.
+                    key = sim + (a.neg_minus1_bonus if canon[d][-1] == pm else 0.0)
+                    if key > bkey:
+                        best, bid, bkey = d, sim, key
                 if best is None or bid < a.neg_min_identity:
                     break
                 used_neg.add(best)
@@ -595,6 +636,7 @@ def main():
                     "parent": parent, "design": best, "sequence": canon[best],
                     "length": len(canon[best]), "minus1": canon[best][-1],
                     "identity_to_parent": f"{bid:.3f}",
+                    "minus1_match": "True" if canon[best][-1] == pm else "False",
                     "composite": f"{comp_of[best]:.4f}",
                     "note": f"predicted non-binder; {kind}",
                 })
@@ -609,7 +651,8 @@ def main():
             for parent in picked:
                 if made >= per["scramble"]:
                     break
-                sc = make_scramble(canon[parent], rng, forbidden)
+                sc = make_scramble(canon[parent], rng, forbidden,
+                                   not a.scramble_free_minus1)
                 if sc is None:
                     continue
                 forbidden.add(sc)
@@ -618,6 +661,7 @@ def main():
                     "parent": parent, "design": "", "sequence": sc,
                     "length": len(sc), "minus1": sc[-1],
                     "identity_to_parent": f"{identity(canon[parent], sc):.3f}",
+                    "minus1_match": "True" if sc[-1] == canon[parent][-1] else "False",
                     "composite": "",
                     "note": f"composition of {parent} reordered, "
                             f"{a.nucleophile}+1 held",
@@ -628,7 +672,8 @@ def main():
                       f"made distinct from their parent")
 
         ccols = ["id", "type", "parent", "design", "sequence", "length",
-                 "minus1", "identity_to_parent", "composite", "note"]
+                 "minus1", "minus1_match", "identity_to_parent", "composite",
+                 "note"]
         with open(out / "controls.csv", "w", newline="") as fh:
             wc = csv.DictWriter(fh, fieldnames=ccols, lineterminator="\n")
             wc.writeheader()
@@ -649,8 +694,14 @@ def main():
          "neg_quantile": a.neg_quantile, "seed": a.seed}, indent=2) + "\n")
 
     # --- report ----------------------------------------------------------
+    n_cl = len(set(cl[d] for d in picked))
     print(f"\nselected {len(rows)}/{a.n_candidates} from {len(designs)} scored "
-          f"design(s) in {len(set(cl[d] for d in picked))} cluster(s)")
+          f"design(s) in {n_cl} cluster(s)")
+    if n_cl < len(picked):
+        print(f"[*] {len(picked) - n_cl} design(s) share a cluster with another "
+              f"pick: a band ran out of distinct clusters and the "
+              f"--max-per-cluster cap was relaxed to fill its quota. Lower "
+              f"--strata, lower -n, or loosen --seq-identity to avoid it.")
     for c in sorted(w):
         v = sorted(float(r[c]) for r in rows if r[c])
         if v:
@@ -679,6 +730,10 @@ def main():
             med = sorted(ids)[len(ids) // 2]
             print(f"  negatives: identity to parent {min(ids):.2f}-{max(ids):.2f} "
                   f"(median {med:.2f})")
+            mm = sum(1 for r in ctrl_rows
+                     if r["type"] == "negative" and r["minus1_match"] == "True")
+            print(f"  negatives keeping the parent's -1 residue: "
+                  f"{mm}/{len(ids)}")
             if med < 0.35:
                 print(f"  [WARN] these negatives share little with their "
                       f"parents, so they are generic non-binders rather than "
