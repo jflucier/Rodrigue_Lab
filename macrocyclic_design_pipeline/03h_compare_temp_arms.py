@@ -16,6 +16,13 @@ the two columns together:
                                         duplicates come from the backbones
                                         being similar, not from cold sampling
 
+BUT READ THE SEQUENCE-SPACE TABLE, NOT JUST uniq/des. At a few hundred
+backbones collisions are rare in every arm, so the per-design uniqueness ratio
+sits near 1.0 regardless and looks flat. Collisions grow as N^2/(2S), so the
+duplicate COUNT still distinguishes the arms, and S is what sets the duplicate
+rate at campaign scale. On the Mcl1 sweep uniq/des differed by 1.3% while S
+differed by 2.6x.
+
     python 03h_compare_temp_arms.py \\
       --arm baseline=${OUT}/03g_temp_sweep/Mcl1/baseline \\
       --arm warm=${OUT}/03g_temp_sweep/Mcl1/warm \\
@@ -223,7 +230,38 @@ def main():
         print("  sequences are the ones that work, so sampling changes cannot")
         print("  prevent them -- deduplicate downstream (03f) instead.")
 
+    # Effective sequence space, from the collision rate. The per-design
+    # uniqueness ratio cannot see this: at N ~ 1000 duplicates are rare in
+    # every arm, so uniq/des sits near 1.0 whatever the underlying space is.
+    # Collisions grow as N^2/(2S), so the duplicate COUNT does distinguish
+    # them -- and S is what decides the duplicate rate at campaign scale.
     base = rows[0]
+    dups = {r["arm"]: r["designs"] - r["unique_rings"] for r in rows}
+    if all(d > 0 for d in dups.values()):
+        print("\neffective sequence space (collisions ~ N^2 / 2S):")
+        S = {r["arm"]: r["designs"] ** 2 / (2 * dups[r["arm"]]) for r in rows}
+        for r in rows:
+            n = r["arm"]
+            line = (f"  {n:<{w}} N {r['designs']:>5}  duplicates "
+                    f"{dups[n]:>4}   S ~ {S[n]:>10,.0f}"
+                    f"   {S[n] / S[base['arm']]:>4.1f}x")
+            if n != base["arm"]:
+                exp = dups[base["arm"]] * (r["designs"] / base["designs"]) ** 2
+                obs = dups[n]
+                pv = sum(math.exp(-exp) * exp ** k / math.factorial(k)
+                         for k in range(obs + 1))
+                line += f"   (expected {exp:.0f} if S matched baseline, P<=obs {pv:.4f})"
+            print(line)
+        print("  projected duplicate rate, N / 2S:")
+        hdr = "    designs" + "".join(f"{r['arm']:>12}" for r in rows)
+        print(hdr)
+        for N in (base["designs"], 5000, 20000, 50000):
+            print(f"    {N:>7}" + "".join(
+                f"{min(1.0, N / (2 * S[r['arm']])):>11.1%}" for r in rows))
+        print("  Small counts: these S estimates rest on a handful of collision")
+        print("  events, so treat the ratios as approximate and the P-values as")
+        print("  the evidence that they differ at all.")
+
     print(f"\nrelative to {base['arm']!r}:")
     for r in rows[1:]:
         du = (r["unique_rings"] / base["unique_rings"] - 1) * 100 \
@@ -240,9 +278,10 @@ def main():
             dr = (r["recovery"] - base["recovery"]) * 100
             line += f"\n  {'':<{w}} recovery {dr:+.1f} pp"
             if abs(dpd) <= 3 and du > 5:
-                line += ("   <- the extra unique rings are extra DESIGNS, not "
-                         "more varied ones: temperature is raising the step-3 "
-                         "success rate, not the diversity")
+                line += ("   <- the extra unique rings are mostly extra "
+                         "DESIGNS. Read the sequence-space table above before "
+                         "concluding the sequences are no more varied: at this "
+                         "N, uniq/des is near 1.0 either way and cannot tell.")
             elif dpd > 3 and dr > -1:
                 line += "   <- genuinely more varied sequences at no measurable cost"
             elif dpd > 3:
