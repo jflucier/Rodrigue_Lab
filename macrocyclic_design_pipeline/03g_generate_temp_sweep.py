@@ -9,8 +9,8 @@ WHY THE TEMPERATURE LIST, NOT "THE TEMPERATURE". Step 3 asks ProteinMPNN for
 --num-seq-per-temp samples at each of --mpnn-temps, and its selection loop
 takes the FIRST sample that satisfies the one-serine constraint, then breaks.
 ProteinMPNN emits samples in the order the temperatures are given, so with the
-default list starting at 0.0001 the accepted sequence is almost always a
-near-argmax one. The effective sampling temperature is the MINIMUM of the
+pre-2026-12 list starting at 0.0001 the accepted sequence was almost always
+a near-argmax one. The effective sampling temperature is the MINIMUM of the
 list, and raising the others changes nothing. So an arm is defined by its
 whole list, and the useful arms start hotter.
 
@@ -42,8 +42,9 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).resolve().parent
 STEP3 = SCRIPT_DIR / "03_generate_sequence_design_cycle_pipeline.py"
 
-# name -> --mpnn-temps. The baseline is step 3's own default; the others drop
-# the near-zero entries, which is what actually changes the accepted sample.
+# name -> --mpnn-temps. 'baseline' is pinned to the PRE-2026-12 ladder, which
+# is no longer step 3's default -- it is the historical arm, kept literal so
+# past sweeps stay reproducible. 'warm' is now step 3's default.
 DEFAULT_ARMS = {
     "baseline": "0.0001 0.02 0.04 0.06 0.08 0.10 0.12 0.14",
     "warm":     "0.05 0.08 0.10 0.15 0.20",

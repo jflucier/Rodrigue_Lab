@@ -211,11 +211,30 @@ backbones first, where a fix has to prove itself.
 ProteinMPNN for `--num-seq-per-temp` samples at each of `--mpnn-temps`, and its
 selection loop takes the **first** sample satisfying the one-serine constraint,
 then breaks. ProteinMPNN emits samples in the order the temperatures are given,
-so with the default list — `0.0001 0.02 0.04 ...` — the accepted sequence is
-almost always a near-argmax one. The effective sampling temperature is the
+so with the pre-2026-12 list — `0.0001 0.02 0.04 ...` — the accepted sequence
+was almost always a near-argmax one. The effective sampling temperature is the
 **first entry**; raising the others changes nothing. That is the mechanism
 behind the 378 cross-backbone duplicates: near-deterministic decoding gives
 similar backbones the same answer.
+
+**The sweep settled this, and the default changed (2026-12).** `--mpnn-temps`
+now defaults to `0.05 0.08 0.10 0.15 0.20` (the sweep's `warm` arm). On 300
+Mcl1 backbones, against the old ladder:
+
+| | old ladder | `warm` (now default) |
+|---|---|---|
+| backbones producing output | 87.0% | 92.3% |
+| recovery (step-4 passed) | 0.116 | 0.114 (p = 0.886, n.s.) |
+| effective sequence space S | ~16,900 | ~33,800 (P = 0.004) |
+| projected duplicates at 20k designs | 59% | 30% |
+
+Per-design uniqueness (`uniq/des`) differs by only 1.3% and is **not** the
+metric to read — at N ≈ 1,000 collisions are rare in every arm, so that ratio
+sits near 1.0 regardless. Read the effective-sequence-space block in 03h.
+
+Pass `--mpnn-temps '0.0001 0.02 0.04 0.06 0.08 0.10 0.12 0.14'` to reproduce a
+pre-2026-12 run. 03g's `baseline` arm stays pinned to that ladder for exactly
+this reason, so it no longer tracks step 3's default.
 
 ```bash
 # 1. set up the arms (one shared backbone subsample, temperature is the only

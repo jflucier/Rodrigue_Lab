@@ -541,10 +541,16 @@ def main():
     ap.add_argument("--mpnn-workers", type=int, default=1,
                     help="Concurrent ProteinMPNN processes sharing the GPU inside each MPNN "
                          "array task (default 1 = previous behavior)")
-    ap.add_argument("--mpnn-temps", default="0.0001 0.02 0.04 0.06 0.08 0.10 0.12 0.14",
+    ap.add_argument("--mpnn-temps", default="0.05 0.08 0.10 0.15 0.20",
                     help="Space-separated sampling temperatures, all sampled in ONE ProteinMPNN "
-                         "call; lowest temperature with a valid sequence wins (default = the old "
-                         "retry ladder)")
+                         "call; the FIRST sample satisfying the one-serine constraint wins, and "
+                         "samples come back in the order the temperatures are given, so the "
+                         "effective temperature is the FIRST entry. The default deliberately "
+                         "omits near-zero entries: on the Mcl1 sweep a list starting at 0.0001 "
+                         "halved the effective sequence space (S ~ 17k vs ~34k, P=0.004) with no "
+                         "measurable recovery gain. Pass the old ladder "
+                         "'0.0001 0.02 0.04 0.06 0.08 0.10 0.12 0.14' to "
+                         "reproduce pre-2026-12 runs.")
     ap.add_argument("--num-seq-per-temp", type=int, default=20,
                     help="Sequences sampled per temperature (default 20, as before per attempt)")
     ap.add_argument("--mpnn-batch-size", type=int, default=20,
