@@ -8,6 +8,14 @@ Writes in <out-dir>:
   tiebreak_candidates.csv    agree==False, no error (candidates for Chai-1/AF3 tiebreak)
   cboltz_errors.csv          rows with an error
   consensus_hits.fasta       binder sequences of consensus hits
+
+With --afcyc-csv, the step-4 metrics are joined onto every row by design id.
+Without it the consensus file carries only CyclicBoltz1's own numbers, and
+every downstream consumer has to re-join step 4 itself -- which is easy to
+forget, and fails silently as a quietly smaller metric set.
+Column names match 06b/07b: rmsd -> rmsd_afcyc_vs_input, ipae -> ipae_afcyc,
+plddt -> plddt_afcyc. They are NOT called rmsd/ipae here, because rmsd would
+be ambiguous beside rmsd_binder and rmsd_target.
 """
 import argparse
 import csv
@@ -19,11 +27,21 @@ from pathlib import Path
 COLS = ["design", "round", "sequence", "rmsd_binder", "rmsd_target", "agree", "iptm", "ptm",
         "confidence_score", "complex_plddt", "complex_iplddt", "ref_source", "error"]
 
+# (column in 04b afcyc_filter_summary.csv, column written here). Same mapping
+# 06b and 07b use, so one name means one thing across the pipeline.
+AF_CARRY = [("rmsd", "rmsd_afcyc_vs_input"), ("ipae", "ipae_afcyc"),
+            ("ipae_m0", "ipae_m0_afcyc"), ("ipae_max", "ipae_max_afcyc"),
+            ("plddt", "plddt_afcyc")]
+
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir")
     ap.add_argument("--expected-tasks", type=int, default=None)
+    ap.add_argument("--afcyc-csv", default=None,
+                    help="04b afcyc_filter_summary.csv. Joins ipae/rmsd/plddt "
+                         "onto every row by design id, so the consensus file "
+                         "is self-contained for steps 7 and 9.")
     a = ap.parse_args()
     out = Path(a.out_dir)
 
@@ -62,6 +80,47 @@ def main():
             print(f"[WARN] {len(miss)} task CSV(s) missing: {miss[:20]}{' ...' if len(miss) > 20 else ''}")
     if not rows:
         raise SystemExit("no rows found")
+
+    # --- join step 4 -----------------------------------------------------
+    if a.afcyc_csv:
+        af = {}
+        with open(a.afcyc_csv, newline="") as fh:
+            rdr = csv.DictReader(fh)
+            have = [(src, dst) for src, dst in AF_CARRY
+                    if src in (rdr.fieldnames or [])]
+            if "design" not in (rdr.fieldnames or []):
+                raise SystemExit(f"[FATAL] {a.afcyc_csv} has no 'design' column")
+            for r in rdr:
+                if r.get("design"):
+                    af[r["design"]] = {dst: r.get(src, "") for src, dst in have}
+        miss = [src for src, _ in AF_CARRY if src not in [s_ for s_, _ in have]]
+        if miss:
+            print(f"[WARN] {a.afcyc_csv} has no {miss}; those columns will be "
+                  f"absent downstream")
+        added = [dst for _, dst in have]
+        fields = (fields or COLS) + [c for c in added if c not in (fields or COLS)]
+        hit = 0
+        for r in rows:
+            got = af.get(r.get("design"))
+            if got:
+                hit += 1
+                r.update(got)
+            else:
+                r.update({c: "" for c in added})
+        print(f"[*] step 4 join: {hit}/{len(rows)} row(s) matched in "
+              f"{a.afcyc_csv}; added {added}")
+        if hit == 0:
+            print("[WARN] nothing matched -- design ids differ between the two "
+                  "files. Check you pointed at the same target's step 4 output.")
+        elif hit < len(rows):
+            # An afcyc ERROR row has no metrics but still exists, so a real
+            # miss means the design was never predicted at step 4 at all.
+            print(f"[WARN] {len(rows) - hit} row(s) had no step-4 entry; their "
+                  f"{added} are empty.")
+    else:
+        print("[*] no --afcyc-csv: consensus_hits.csv will carry CyclicBoltz1 "
+              "metrics only. Steps 7/9 will then need the step-4 file passed "
+              "separately.")
 
     def write(name, subset):
         with open(out / name, "w", newline="") as fh:

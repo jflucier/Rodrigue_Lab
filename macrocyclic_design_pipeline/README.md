@@ -410,12 +410,28 @@ python ${PIPE}/05_generate_cyclicboltz_pipeline.py \
 bash ${BASE}/05_cyclicboltz_outputs/Mcl1/submit_cboltz.sh
 
 python ${PIPE}/05b_merge_cyclicboltz_csvs.py \
-  ${BASE}/05_cyclicboltz_outputs/Mcl1 --expected-tasks 9
+  ${BASE}/05_cyclicboltz_outputs/Mcl1 --expected-tasks 9 \
+  --afcyc-csv ${BASE}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv
 ```
 
 Produces `consensus_hits.csv` (AfCycDesign and CyclicBoltz1 agree on the
 binder pose within 2 Å) and `tiebreak_candidates.csv` (they don't).
 **`consensus_hits.csv` is the hit list.** For Mcl1: 4,864 hits.
+
+**Pass `--afcyc-csv`.** CyclicBoltz1's task CSVs carry only its own numbers
+(`rmsd_binder`, `iptm`, `confidence_score`), so without this flag the consensus
+file has no `ipae` or `rmsd` and every later stage has to re-join step 4
+itself. That is easy to forget and fails quietly: steps 7 and 9 just rank on a
+smaller metric set and say nothing unless you read their column lines. With the
+flag, `consensus_hits.csv` is self-contained.
+
+The joined columns use the suffixed names 06b and 07b already use —
+`rmsd → rmsd_afcyc_vs_input`, `ipae → ipae_afcyc`, `plddt → plddt_afcyc` —
+because a bare `rmsd` would be ambiguous beside `rmsd_binder` and
+`rmsd_target`. Step 9 accepts either spelling and reports which it used.
+
+The join is left-outer on design id: a design with no step-4 row (or a step-4
+`ERROR` row) keeps empty values and is counted in the printed match rate.
 
 ### 6. Final hit list
 
@@ -843,6 +859,8 @@ python ${PIPE}/09_select_candidates.py -n 64 \
   --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
   --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \
   --conservation-csv ${OUT}/08_specificity/Mcl1/target/epitope_conservation_by_design.csv \
+  --afcyc-csv        ${OUT}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv \
+  --afcyc-csv        ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --out-dir          ${OUT}/09_selection/Mcl1 \
   --strata 4 --controls-pct 25
@@ -851,6 +869,34 @@ python ${PIPE}/09_select_candidates.py -n 64 \
 Every metric source is optional; give what you have. Outputs `candidates.csv`,
 `candidates.fasta`, `controls.csv`, `controls.fasta` and
 `selection_params.json`.
+
+**One `--afcyc-csv` is enough if 05b was run with its own `--afcyc-csv`** —
+the consensus file then already carries `ipae_afcyc` and `rmsd_afcyc_vs_input`
+alongside CyclicBoltz1's `rmsd_binder`, `iptm` and `confidence_score`, and all
+five confidence metrics reach the composite from one file:
+
+```bash
+  --afcyc-csv ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
+```
+
+For a consensus file built **before** that flag existed, the five metrics are
+split across two files and you pass both:
+
+| file | supplies |
+|---|---|
+| `04b afcyc_filter_summary.csv` | `ipae`, `rmsd` |
+| `05 consensus_hits.csv` | `rmsd_binder`, `iptm`, `confidence_score` |
+
+All four metric flags are repeatable and also accept a comma-separated list.
+Passing only one of a split pair silently costs you the other's axes, so the
+run prints the columns each file supplied and warns naming any of a stage's
+metrics that no file provided. Re-running 05b is cheaper than remembering
+this — it only re-merges the task CSVs.
+
+The two files are not interchangeable where names overlap: `consensus_hits.csv`
+holds step-5 **consensus** values (it has `ref_source` and `agree` columns),
+not AF-cyclic ones. When several files supply the same column the later
+`--afcyc-csv` wins, and the run says so.
 
 #### `candidates.csv` columns
 

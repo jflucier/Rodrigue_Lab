@@ -81,19 +81,42 @@ def fnum(v):
         return None
 
 
+# File column -> the METRICS key it means. 06b, 07b and 05b all disambiguate
+# the step-4 numbers by suffix, because a bare "rmsd" would be ambiguous beside
+# rmsd_binder and rmsd_target. Step 9 accepts either spelling.
+COLUMN_ALIASES = {"ipae_afcyc": "ipae",
+                  "rmsd_afcyc_vs_input": "rmsd",
+                  "plddt_afcyc": "plddt"}
+
+
 def read_table(path, want):
-    """{design: {col: value}} for the columns in `want` that exist."""
+    """{design: {metric: value}} for the metrics in `want` the file can supply.
+
+    Returns the METRICS key, not the column name it came from, so an aliased
+    column feeds the composite under the same name as a direct one.
+    """
     out = {}
     with open(path, newline="") as fh:
         rdr = csv.DictReader(fh)
-        cols = [c for c in want if c in (rdr.fieldnames or [])]
-        if "design" not in (rdr.fieldnames or []):
+        fn = rdr.fieldnames or []
+        if "design" not in fn:
             raise SystemExit(f"[FATAL] {path} has no 'design' column")
+        pick = {}
+        for c in want:
+            if c in fn:
+                pick[c] = c
+                continue
+            for alt, canon in COLUMN_ALIASES.items():
+                if canon == c and alt in fn:
+                    pick[c] = alt
+                    break
+        cols = list(pick)
         for r in rdr:
             d = r.get("design")
             if d:
-                out[d] = {c: fnum(r[c]) for c in cols}
-    return out, cols
+                out[d] = {k: fnum(r[src]) for k, src in pick.items()}
+    aliased = {k: v for k, v in pick.items() if k != v}
+    return out, cols, aliased
 
 
 def read_sequences(path: Path):
@@ -247,12 +270,14 @@ def main():
     ap.add_argument("--sequences", required=True,
                     help="FASTA, or CSV with design + sequence columns")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--rosetta-csv", default=None, help="07b rosetta_metrics.csv")
-    ap.add_argument("--gap-csv", default=None, help="08e counter_screen_gap.csv")
-    ap.add_argument("--conservation-csv", default=None,
-                    help="08c epitope_conservation_by_design.csv")
-    ap.add_argument("--afcyc-csv", default=None,
-                    help="04b afcyc_filter_summary.csv (ipae, rmsd)")
+    ap.add_argument("--rosetta-csv", default=None, action="append",
+                    help="REPEATABLE (or comma-separated). 07b rosetta_metrics.csv")
+    ap.add_argument("--gap-csv", default=None, action="append",
+                    help="REPEATABLE (or comma-separated). 08e counter_screen_gap.csv")
+    ap.add_argument("--conservation-csv", default=None, action="append",
+                    help="REPEATABLE (or comma-separated). 08c epitope_conservation_by_design.csv")
+    ap.add_argument("--afcyc-csv", default=None, action="append",
+                    help="REPEATABLE (or comma-separated). AF-cyclic/confidence metrics. 04b afcyc_filter_summary.csv has ipae+rmsd; 05 consensus_hits.csv has rmsd_binder+iptm+confidence_score -- pass both to use all five.")
     ap.add_argument("--hits-tsv", default=None,
                     help="design<TAB>pdb; only needed to record the structure path")
     ap.add_argument("--weights", default=None,
@@ -351,43 +376,59 @@ def main():
           f"already started there, {len(canon) - started} rotated")
 
     # --- metrics ---------------------------------------------------------
-    SOURCE_FILE = {"rosetta": "07 rosetta_metrics.csv",
-                   "gap": "08e counter_screen_gap.csv",
-                   "conservation": "08c epitope_conservation.csv",
-                   "afcyc": "04b afcyc_filter_summary.csv"}
+    # Where the rest of a stage's metrics usually live, when one file has
+    # only some of them. Hint text only -- never assume the layout.
+    SOURCE_HINT = {"afcyc": "04b afcyc_filter_summary.csv has ipae/rmsd; "
+                            "05 consensus_hits.csv has rmsd_binder/iptm/"
+                            "confidence_score. "}
     sources = {"rosetta": a.rosetta_csv, "gap": a.gap_csv,
                "conservation": a.conservation_csv, "afcyc": a.afcyc_csv}
     data, used = defaultdict(dict), []
     extra = defaultdict(dict)
-    for src, path in sources.items():
-        if not path:
+    for src, paths in sources.items():
+        if not paths:
             continue
-        want = [c for c, (s, _) in METRICS.items() if s == src]
-        tbl, cols = read_table(Path(path), want + ["worst_paralog", "n_bound"])
-        cols = list(dict.fromkeys(cols))   # "n_bound" is both a METRIC and
-                                           # explicitly requested above
-        for d, row in tbl.items():
-            for c in cols:
-                if c in METRICS and row.get(c) is not None:
-                    data[d][c] = row[c]
-        used += [c for c in cols if c in METRICS]
-        if src == "gap":
-            with open(path, newline="") as fh:
-                for r in csv.DictReader(fh):
-                    if r.get("design"):
-                        extra[r["design"]]["worst_paralog"] = r.get("worst_paralog", "")
-        print(f"[*] {path}: {len(tbl)} row(s), columns {cols or '(none usable)'}")
+        # One stage's metrics can be split across files: 04b carries ipae and
+        # rmsd, step 5's consensus_hits.csv carries rmsd_binder, iptm and
+        # confidence_score. Neither is wrong; the flag takes both.
+        paths = [x for p in paths for x in str(p).split(",") if x]
+        want = [c for c, (s_, _) in METRICS.items() if s_ == src]
+        got = []
+        for path in paths:
+            tbl, cols, aliased = read_table(
+                Path(path), want + ["worst_paralog", "n_bound"])
+            cols = list(dict.fromkeys(cols))   # "n_bound" is both a METRIC and
+                                               # explicitly requested above
+            dup = [c for c in cols if c in got]
+            for d, row in tbl.items():
+                for c in cols:
+                    if c in METRICS and row.get(c) is not None:
+                        data[d][c] = row[c]
+            got += [c for c in cols if c in METRICS and c not in got]
+            if src == "gap":
+                with open(path, newline="") as fh:
+                    for r in csv.DictReader(fh):
+                        if r.get("design"):
+                            extra[r["design"]]["worst_paralog"] = r.get("worst_paralog", "")
+            shown = [f"{c} (from {aliased[c]})" if c in aliased else c
+                     for c in cols]
+            print(f"[*] {path}: {len(tbl)} row(s), "
+                  f"columns {shown or '(none usable)'}")
+            if dup:
+                print(f"[WARN] {dup} also came from an earlier --{src}-csv "
+                      f"file; this file's values win.")
+        used += got
         # A file can be a partially valid source for a stage -- step 5's
         # consensus_hits.csv carries iptm/confidence_score/rmsd_binder but not
         # ipae/rmsd. Without this the composite silently loses those axes and
         # the only clue is counting names in the "composite over" line.
-        gone = [c for c in want if c not in cols]
-        if gone and cols:
+        gone = [c for c in want if c not in got]
+        if gone and got:
             print(f"[WARN] --{src.replace('_', '-')}-csv supplied "
-                  f"{len(cols)}/{len(want)} of the {src} metrics; missing "
-                  f"{gone}. They are absent from the composite. Check this is "
-                  f"the file you meant -- the canonical {src} source is "
-                  f"{SOURCE_FILE.get(src, 'its own stage output')}.")
+                  f"{len(got)}/{len(want)} of the {src} metrics; missing "
+                  f"{gone}. They are absent from the composite. "
+                  f"{SOURCE_HINT.get(src, '')}The flag is repeatable: pass it "
+                  f"again with the file holding the rest.")
     if not used:
         raise SystemExit("[FATAL] no metric columns found in any input")
 
