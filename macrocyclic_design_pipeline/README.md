@@ -230,16 +230,36 @@ python ${PIPE}/03g_generate_temp_sweep.py \
   --pass-through "--mpnn-workers 48 --chunk-size 1000 --relax-cpus 60 --queue 'gh-bio,gh-preempt-low'"
 bash ${OUT}/03g_temp_sweep/Mcl1/submit_all_arms.sh
 
-# 2. fold each arm with step 4 as usual, then compare
+# 2. fold each arm with step 4, with IDENTICAL cutoffs for all three
+S=${OUT}/03g_temp_sweep/Mcl1
+for ARM in baseline warm hot; do
+  python ${PIPE}/04_generate_afcyc_pipeline.py \
+    --mpnn-relax-out ${S}/${ARM} \
+    --out-dir        ${S}/${ARM}_afcyc \
+    --sif            ${PIPE}/containers/afcycdesign_gh200.sif \
+    --n-rounds 4 --queue 'gh-bio,gh-preempt-low'
+  bash ${S}/${ARM}_afcyc/submit_afcyc.sh
+done
+# when the arrays finish:
+for ARM in baseline warm hot; do
+  python ${PIPE}/04b_merge_afcyc_csvs.py ${S}/${ARM}_afcyc
+done
+
+# 3. compare
 python ${PIPE}/03h_compare_temp_arms.py \
-  --arm baseline=${OUT}/03g_temp_sweep/Mcl1/baseline \
-  --arm warm=${OUT}/03g_temp_sweep/Mcl1/warm \
-  --arm hot=${OUT}/03g_temp_sweep/Mcl1/hot \
-  --metrics baseline=<04 out>/baseline/afcyc_filter_summary.csv \
-  --metrics warm=<04 out>/warm/afcyc_filter_summary.csv \
-  --metrics hot=<04 out>/hot/afcyc_filter_summary.csv \
-  --metric-col ipae --metric-max 0.23
+  --arm baseline=${S}/baseline --arm warm=${S}/warm --arm hot=${S}/hot \
+  --metrics baseline=${S}/baseline_afcyc/afcyc_filter_summary.csv \
+  --metrics warm=${S}/warm_afcyc/afcyc_filter_summary.csv \
+  --metrics hot=${S}/hot_afcyc/afcyc_filter_summary.csv \
+  --pass-col passed
 ```
+
+`passed` is step 4's own verdict over iPAE, RMSD and pLDDT, so every arm is
+judged by the production cutoffs rather than by one metric re-thresholded in
+03h. Leave `--ipae-cutoff`/`--rmsd-cutoff` at their defaults for all three arms
+— a difference in cutoffs would make the recovery column meaningless.
+`--metric-col ipae --metric-max 0.23` is the alternative if you want recovery
+at a cutoff you did not run with.
 
 **The sampling budget is equalised across arms.** Arms have different numbers
 of temperatures, so a fixed `--num-seq-per-temp` would give them different

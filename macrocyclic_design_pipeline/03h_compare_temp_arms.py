@@ -23,7 +23,12 @@ the two columns together:
       --metrics baseline=<04 out>/baseline/afcyc_filter_summary.csv \\
       --metrics warm=<04 out>/warm/afcyc_filter_summary.csv \\
       --metrics hot=<04 out>/hot/afcyc_filter_summary.csv \\
-      --metric-col ipae --metric-max 0.23
+      --pass-col passed
+
+'passed' is step 4's own verdict over iPAE, RMSD and pLDDT, so every arm is
+judged by the production cutoffs. --metric-col/--metric-max re-thresholds a
+single column instead, if you want to see recovery at a cutoff you did not
+run with.
 
 Without --metrics it reports diversity only, which is still enough to see
 whether temperature moves the needle at all.
@@ -86,6 +91,12 @@ def main():
     ap.add_argument("--arm", action="append", required=True, metavar="NAME=DIR")
     ap.add_argument("--metrics", action="append", default=[], metavar="NAME=CSV",
                     help="step-4 output for an arm, to measure recovery")
+    ap.add_argument("--pass-col", default=None, metavar="COL",
+                    help="count recovery from a boolean column instead of a "
+                         "threshold. Step 4 writes 'passed', its own verdict "
+                         "over iPAE, RMSD and pLDDT -- using it means every arm "
+                         "is judged by the same cutoffs you run in production, "
+                         "rather than by one metric re-thresholded here.")
     ap.add_argument("--metric-col", default="ipae")
     ap.add_argument("--metric-max", type=float, default=None,
                     help="a design passes when metric-col is at or below this")
@@ -111,8 +122,9 @@ def main():
     unknown = set(mets) - set(arms)
     if unknown:
         raise SystemExit(f"[FATAL] --metrics for unknown arm(s): {unknown}")
-    if mets and a.metric_max is None and a.metric_min is None:
-        raise SystemExit("[FATAL] --metrics needs --metric-max or --metric-min")
+    if mets and not a.pass_col and a.metric_max is None and a.metric_min is None:
+        raise SystemExit("[FATAL] --metrics needs --pass-col (e.g. "
+                         "--pass-col passed) or --metric-max/--metric-min")
 
     rows = []
     for name, root in arms.items():
@@ -129,16 +141,26 @@ def main():
             if not f.is_file():
                 print(f"[WARN] arm {name}: no such metrics file {f}")
             else:
+                col = a.pass_col or a.metric_col
                 with open(f, newline="") as fh:
                     rdr = csv.DictReader(fh)
-                    if a.metric_col not in (rdr.fieldnames or []):
+                    if col not in (rdr.fieldnames or []):
                         raise SystemExit(
-                            f"[FATAL] {f} has no column {a.metric_col!r} "
+                            f"[FATAL] {f} has no column {col!r} "
                             f"(columns: {rdr.fieldnames})")
                     tot = ok = 0
                     for r in rdr:
+                        v = r[col]
+                        if a.pass_col:
+                            if v is None or str(v).strip() == "":
+                                continue
+                            tot += 1
+                            if str(v).strip().lower() in ("true", "1", "yes", "y",
+                                                          "pass", "passed"):
+                                ok += 1
+                            continue
                         try:
-                            v = float(r[a.metric_col])
+                            v = float(v)
                         except (TypeError, ValueError):
                             continue
                         if math.isnan(v):
