@@ -30,6 +30,9 @@ docs/changelog periodically — this is a fast-moving codebase.
 
 ## Pipeline stages
 
+Scripts you invoke yourself, in campaign order. Anything not listed here is
+either invoked by a generated SLURM job (next table) or retired to `QC/`.
+
 | Step | Script | What it does |
 |---|---|---|
 | 0 | `00_preprocess_pdb.py` | Strips waters/ligands from target PDBs (Methods 2.2.1); writes `targets_processed.tsv` |
@@ -38,52 +41,58 @@ docs/changelog periodically — this is a fast-moving codebase.
 | 3 | `03_generate_sequence_design_cycle_pipeline.py` | N× [ProteinMPNN → PyRosetta FastRelax + `PeptideCyclizeMover`] |
 | 3c | `03c_bin_by_length_round.py` | Design counts per length per round (reporting only) |
 | 3d | `03d_check_cyclization.py` | **QC: measures the macrocycle N-to-C gap.** Run after every step-3 round |
-| 3e | `03e_recyclize.py` | Re-closes existing design models with the relax half of step 3 only |
+| 3f | `03f_dedup_designs.py` | Collapses designs that are the same ring before step 4 folds them twice |
 | 4 | `04_generate_afcyc_pipeline.py` | AfCycDesign re-prediction; filters on normalized iPAE / Cα RMSD |
 | 4b | `04b_merge_afcyc_csvs.py` | Merges every round's task CSVs → one `afcyc_filter_summary.csv` |
-| 4c | `04c_derive_target_cutoff.py` | Derives an RMSD/iPAE cutoff from the score distribution |
 | 4d | `04d_check_rmsd.py` | Cross-checks predicted vs relaxed-input RMSD |
 | 5 | `05_generate_cyclicboltz_pipeline.py` | CyclicBoltz1 re-prediction; pose agreement with AfCycDesign |
-| 5b | `05b_merge_cyclicboltz_csvs.py` | → `consensus_hits.csv` (both agree) + `tiebreak_candidates.csv` (they don't) |
-| 6 | `06_generate_chai_tiebreak_pipeline.py` | **Retired as a tiebreaker** — see "Step 6" below. Kept for control runs. |
-| 6b | `06b_merge_chai_csvs.py` | Merges Chai CSVs; builds the final hit list. Excludes rescues by default. |
-| 6c | `06c_compare_chai_arms.py` | Paired comparison of two Chai control runs |
+| 5b | `05b_merge_cyclicboltz_csvs.py` | → `consensus_hits.csv` (both agree) + `tiebreak_candidates.csv` (they don't). **Pass `--afcyc-csv`** so the hit list carries the step-4 metrics |
 | 7 | `07_generate_rosetta_pipeline.py` | Rosetta ddG / SAP / CMS on the hit list (Methods 2.4) |
-| 3g | `03g_generate_temp_sweep.py` | Sets up a controlled MPNN temperature sweep on one shared backbone subsample |
-| 3h | `03h_compare_temp_arms.py` | Compares the arms: unique rings vs downstream recovery |
-| 3f | `03f_dedup_designs.py` | Collapses designs that are the same ring before step 4 folds them twice |
 | 7b | `07b_merge_rosetta_csvs.py` | Merges task CSVs; optional cutoff-based selection |
 | 8 | `08_resolve_accession.py` | Gene name → UniProt accession, read from the proteome's own DBREF lines |
 | 8 | `08_generate_specificity_pipeline.py` | Foldseek specificity gate: does the **target** have structural relatives in the host proteome (Methods 2.4, Stage 4) |
-| 8b | `08b_merge_specificity_csvs.py` | Stitches per-shard CSVs when `--workers`/`--n-shards` > 1 |
-| 9 | `09_select_candidates.py` | Ser+1 canonicalisation, clustering, composite ranking, diversity-aware selection of N candidates |
-| 8c | `08c_generate_conservation_pipeline.py` | Writes the SLURM job for the conservation pass (one small CPU job) |
-| 8c | `08c_epitope_conservation.py` | Worker: per design, how much of its epitope is conserved in each step-8 hit |
 | 8d | `08d_generate_counter_pipeline.py` | Writes the SLURM job for the grafting (one job, forked workers) |
-| 8d | `08d_build_counter_complexes.py` | Worker: grafts each design's macrocycle onto the paralogs, via the step-8 alignment |
 | 8e | `08e_counter_screen_gap.py` | `ddG(paralog) − ddG(target)` per design, with the distribution |
+| 9 | `09_select_candidates.py` | Ser+1 canonicalisation, clustering, composite ranking, diversity-aware selection of N candidates |
 
 ### Scripts you don't call directly
 
 Invoked by the generated SLURM scripts on the compute nodes, inside the
-relevant container. Listed here so the numbering isn't confusing — note in
-particular that `04_generate_afcyc_pipeline.py` (you run it) and
-`04_afcycdesign_filter.py` (the job runs it) are different scripts.
+relevant container, or imported as a library. **Do not move these** — they are
+resolved by path relative to the pipeline root, so a job fails at runtime if
+one is missing. Note in particular that `04_generate_afcyc_pipeline.py` (you
+run it) and `04_afcycdesign_filter.py` (the job runs it) are different scripts.
 
 | Script | Called by |
 |---|---|
 | `03b_fastrelax_worker.py` | step 3's FastRelax array |
 | `04_afcycdesign_filter.py` | step 4's array — does the prediction and scoring |
+| `04c_derive_target_cutoff.py` | step 4's generator, to pick a cutoff from the distribution |
 | `05_cyclicboltz_validate.py` | step 5's array — pose comparison and RMSD |
-| `06_prep_chai_msas.py` | step 6's MSA prep job |
-| `06_chai_score.py` | step 6's array — pose comparison vs AfCycDesign and CyclicBoltz1 |
 | `07_rosetta_metrics.py` | step 7's array — runs `interface_metrics.xml`, parses `score.sc` |
-| `compare_pdb_input_vs_prediction.py` | standalone debugging utility |
+| `08_specificity_filter.py` | step 8's array; also imported by 08c and 08d |
+| `08b_merge_specificity_csvs.py` | step 8, to stitch per-shard CSVs when `--workers`/`--n-shards` > 1 |
+| `08c_epitope_conservation.py` | the conservation job **and** imported by `08d_build_counter_complexes.py` for `load_hits()` / `epitope_positions()` |
+| `08d_build_counter_complexes.py` | step 8d's array — grafts each design onto the paralogs |
 
-The hit list comes out of step 5 (`consensus_hits.csv`), carried through 6b;
-step 7 then measures each hit with Rosetta. `07_rosetta_filter.py` is the
-superseded single-process stub — it hard-codes a `rosetta/` subdirectory that
-does not exist and runs serially — and can be deleted.
+`07_rosetta_metrics.py` is the one most easily mistaken for dead code: the
+generator invokes it through a `__ROSETTA_PYTHON__` placeholder, so it never
+appears next to a literal `python` and a naive grep will not find the call.
+
+### Retired — `QC/`
+
+Not part of a campaign run. They still work; they just live in `QC/` to keep
+the top level readable. Call them as `${PIPE}/QC/<script>`.
+
+| Script | Why it is there |
+|---|---|
+| `03e_recyclize.py` | Re-closes existing design models with the relax half of step 3. Only needed when 3d reports bad gaps |
+| `03g_generate_temp_sweep.py` | Set up the MPNN temperature sweep. The question is settled — the answer is now `--mpnn-temps`' default |
+| `03h_compare_temp_arms.py` | Compares sweep arms. **Still useful on one arm**: run it on a new campaign to get that target's effective sequence space |
+| `06_prep_chai_msas.py`, `06_chai_score.py`, `06_generate_chai_tiebreak_pipeline.py`, `06b_merge_chai_csvs.py`, `06c_compare_chai_arms.py` | Step 6 retired as a tiebreaker — see "Step 6" below. Kept for control runs |
+| `07_rosetta_filter.py` | Superseded single-process stub: hard-codes a `rosetta/` subdirectory that does not exist and runs serially |
+| `08c_generate_conservation_pipeline.py` | Epitope conservation is annotation only — it is no longer a step-9 ranking input (see step 9). Its worker `08c_epitope_conservation.py` **stays in the root**, because 08d imports it |
+| `compare_pdb_input_vs_prediction.py` | Standalone debugging utility |
 
 ## Full worked run (Mcl1)
 
@@ -203,7 +212,11 @@ of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
 test a change to the closure protocol, and `--worst-first` puts the most open
 backbones first, where a fix has to prove itself.
 
-### 3g/3h. MPNN temperature sweep (is diversity free?)
+### 3g/3h. MPNN temperature sweep (is diversity free?) — `QC/`
+
+> **Settled; retired to `QC/`.** The answer is baked into `--mpnn-temps`'
+> default. Re-run only to re-test temperature on a new target. `03h` alone is
+> still worth one run per campaign — see the single-arm note at the end.
 
 03f removes duplicates after the fact. This asks whether fewer need to be made.
 
@@ -240,7 +253,7 @@ this reason, so it no longer tracks step 3's default.
 # 1. set up the arms (one shared backbone subsample, temperature is the only
 #    difference). Pass production's own step-3 options so the baseline arm IS
 #    the production configuration.
-python ${PIPE}/03g_generate_temp_sweep.py \
+python ${PIPE}/QC/03g_generate_temp_sweep.py \
   --backbones-dir ${OUT}/02_rfpeptides_runs_normalized/Mcl1 \
   --out-dir       ${OUT}/03g_temp_sweep/Mcl1 \
   --sif           ${PIPE}/containers/proteinmpnn.sif \
@@ -265,7 +278,7 @@ for ARM in baseline warm hot; do
 done
 
 # 3. compare
-python ${PIPE}/03h_compare_temp_arms.py \
+python ${PIPE}/QC/03h_compare_temp_arms.py \
   --arm baseline=${S}/baseline --arm warm=${S}/warm --arm hot=${S}/hot \
   --metrics baseline=${S}/baseline_afcyc/afcyc_filter_summary.csv \
   --metrics warm=${S}/warm_afcyc/afcyc_filter_summary.csv \
@@ -436,7 +449,7 @@ The join is left-outer on design id: a design with no step-4 row (or a step-4
 ### 6. Final hit list
 
 ```bash
-python ${PIPE}/06b_merge_chai_csvs.py \
+python ${PIPE}/QC/06b_merge_chai_csvs.py \
   ${BASE}/06_chai_outputs/Mcl1 \
   --cboltz-out ${BASE}/05_cyclicboltz_outputs/Mcl1 \
   --afcyc-csv ${BASE}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv
@@ -641,7 +654,20 @@ There is also no per-design signal to look for in the first place: all designs
 in a campaign share one epitope on one target, so the question has one answer
 per campaign. Both modes still run, and print this evidence when they do.
 
-#### 8c. Epitope conservation (what to do with a non-empty hit list)
+#### 8c. Epitope conservation (optional annotation — retired to `QC/`)
+
+> **Not part of a campaign run.** This was a *sequence* proxy for
+> cross-reactivity: how conserved the target epitope is in each Foldseek hit.
+> Step 8d/8e now graft every design onto those same hits and measure the
+> Rosetta ddG directly (`per_paralog` in `counter_screen_gap.csv`), which
+> answers the same question by measurement rather than by proxy. 08c is no
+> longer a step-9 ranking input. Run it if you want a per-design epitope table
+> to read by hand; skip it otherwise and save ~8 min.
+>
+> The generator moved to `QC/`; its worker `08c_epitope_conservation.py` did
+> **not**, because `08d_build_counter_complexes.py` imports `load_hits()` and
+> `epitope_positions()` from it. The generator resolves the worker in its own
+> directory first, then the parent, so it works from either place.
 
 Step 8 finds relatives of the target; it cannot say whether they would bind the
 same designs. Two paralogs at the same TM can differ completely in the groove.
@@ -651,7 +677,7 @@ so each design's contact residues are mapped through it and checked for
 identity in the hit.
 
 ```bash
-python ${PIPE}/08c_generate_conservation_pipeline.py \
+python ${PIPE}/QC/08c_generate_conservation_pipeline.py \
   --hits-tsv      ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
   --foldseek-hits ${OUT}/08_specificity/Mcl1/target/foldseek_hits.tsv \
   --out-dir       ${OUT}/08_specificity/Mcl1 \
@@ -1213,7 +1239,7 @@ the graph, would be worth re-running:
 # two arms, same 100 designs (seeded sampling), differing only in --cyclic
 for ARM in linear cyclic; do
   [ $ARM = cyclic ] && CYC=--cyclic || CYC=
-  python ${PIPE}/06_generate_chai_tiebreak_pipeline.py \
+  python ${PIPE}/QC/06_generate_chai_tiebreak_pipeline.py \
     --cboltz-out ${BASE}/05_cyclicboltz_outputs/Mcl1 \
     --out-dir ${BASE}/06_chai_outputs/Mcl1/control_${ARM} \
     --chai-sif ${PIPE}/containers/chai-1_gh200.sif \
@@ -1222,7 +1248,7 @@ for ARM in linear cyclic; do
   bash ${BASE}/06_chai_outputs/Mcl1/control_${ARM}/submit_chai.sh
 done
 
-python ${PIPE}/06c_compare_chai_arms.py \
+python ${PIPE}/QC/06c_compare_chai_arms.py \
   --linear ${BASE}/06_chai_outputs/Mcl1/control_linear \
   --cyclic ${BASE}/06_chai_outputs/Mcl1/control_cyclic \
   --out-csv ${BASE}/06_chai_outputs/Mcl1/control_paired.csv
