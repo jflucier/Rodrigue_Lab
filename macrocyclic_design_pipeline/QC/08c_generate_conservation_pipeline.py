@@ -124,19 +124,20 @@ def main():
     out = Path(a.out_dir).resolve()
     (out / "logs").mkdir(parents=True, exist_ok=True)
 
-    # This generator lives in QC/ (it is not part of a campaign run), but its
-    # worker does not: 08c_epitope_conservation.py is also imported by
-    # 08d_build_counter_complexes.py, so it stays in the pipeline root. Resolve
-    # against whichever directory actually holds it.
-    code_dir = SCRIPT_DIR
-    if not (code_dir / "08c_epitope_conservation.py").is_file():
-        code_dir = SCRIPT_DIR.parent
-    worker = code_dir / "08c_epitope_conservation.py"
-    dep = code_dir / "08_specificity_filter.py"
-    for f in (worker, dep):
-        if not f.is_file():
-            sys.exit(f"[FATAL] missing {f}\n"
-                     f"        Looked in {SCRIPT_DIR} and {SCRIPT_DIR.parent}.")
+    # This generator and its worker both live in QC/, but the step-8 module
+    # they depend on does not -- the step-8 array needs it in the root. So the
+    # two are resolved independently: each is looked for beside us, then up.
+    def _find(name):
+        for d in (SCRIPT_DIR, SCRIPT_DIR.parent):
+            if (d / name).is_file():
+                return d / name
+        sys.exit(f"[FATAL] missing {name}\n"
+                 f"        Looked in {SCRIPT_DIR} and {SCRIPT_DIR.parent}.")
+
+    worker = _find("08c_epitope_conservation.py")
+    dep = _find("08_specificity_filter.py")
+    # Both directories are bound into the container, since the two can differ.
+    code_dirs = sorted({str(worker.parent), str(dep.parent)})
 
     fs_hits = Path(a.foldseek_hits).resolve()
     if not fs_hits.is_file():
@@ -159,12 +160,12 @@ def main():
               f"The job will run and report nothing to check, which is a valid "
               f"result.")
 
-    runner = (f'apptainer exec -B "{a.bind_path},{code_dir}" '
+    runner = (f'apptainer exec -B "{a.bind_path},{",".join(code_dirs)}" '
               f'"{Path(a.sif).resolve()}"') if a.sif else ""
 
     m = {
         "OUT": out, "QUEUE": a.queue, "CPUS": a.cpus, "MEM": a.mem, "TIME": a.time,
-        "SCRIPT_DIR": code_dir, "RUNNER": runner,
+        "SCRIPT_DIR": worker.parent, "RUNNER": runner,
         "HITS_TSV": Path(a.hits_tsv).resolve(), "FS_HITS": fs_hits,
         "CONTACT": a.contact_cutoff, "TM": a.tm_cutoff, "TMMETRIC": a.tm_metric,
         "IDENT": a.identity_cutoff, "MAXHITS": a.max_hits,

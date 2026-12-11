@@ -46,10 +46,93 @@ _spec = importlib.util.spec_from_file_location(
 _sf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_sf)
 
-_spec2 = importlib.util.spec_from_file_location(
-    "_cons", SCRIPT_DIR / "08c_epitope_conservation.py")
-_cons = importlib.util.module_from_spec(_spec2)
-_spec2.loader.exec_module(_cons)
+
+# --- copied from 08c_epitope_conservation.py -------------------------------
+# 08c is an optional annotation pass and lives in QC/; the counter screen is
+# not optional, so it carries its own copy rather than importing across that
+# boundary. These two are duplicated verbatim -- if you change either here,
+# change it there too (and vice versa). They depend only on _sf above.
+
+def load_hits(path: Path, tm_metric, tm_cutoff, exclude, max_hits):
+    """Best row per hit, above cutoff, sorted by TM descending."""
+    col = {"query": 3, "target": 4, "aln": 2}[tm_metric]
+    best = {}
+    n_rows = n_short = 0
+    for line in path.read_text().splitlines():
+        p = line.split("\t")
+        n_rows += 1
+        if len(p) < 13:
+            n_short += 1
+            continue
+        name = p[1]
+        if any(x and x in name for x in exclude):
+            continue
+        tm = float(p[col])
+        if tm < tm_cutoff:
+            continue
+        if name not in best or tm > best[name][0]:
+            best[name] = (tm, p)
+    if n_rows and n_short == n_rows:
+        raise SystemExit(
+            f"[FATAL] {path} has no alignment columns ({n_short}/{n_rows} rows "
+            f"are short). It was written before the alignment fields were added "
+            f"to step 8. Re-run the target search and try again.")
+    ordered = sorted(best.items(), key=lambda kv: -kv[1][0])
+    return ordered[:max_hits] if max_hits else ordered
+
+
+def epitope_positions(pdb: Path, cutoff, macro=None, targ=None):
+    """([(query position, PDB residue number)], target chain length).
+
+    The step-8 target query is the whole target chain written in file order,
+    so the Nth residue of that chain is query position N -- that is what the
+    Foldseek alignment is indexed by. The PDB number is carried alongside
+    because it is the one that means something to a reader: the target is
+    usually trimmed (00_preprocess_pdb.py --target_pos), so the two differ.
+    """
+    atoms = _sf.read_pdb_atoms(pdb)
+    mc, tc = _sf.pick_chains(atoms, macro, targ)
+    order, seen = [], set()
+    for chain, res, *_ in atoms:
+        if chain == tc and res not in seen:
+            seen.add(res)
+            order.append(res)
+    index = {res: i + 1 for i, res in enumerate(order)}
+
+    binder = [a[3] for a in atoms if a[0] == mc]
+    c2 = cutoff * cutoff
+
+    # Pass 1: which target residues touch the macrocycle at all. Early-exit on
+    # the first close atom pair, so this stays O(atoms) in practice.
+    contacts = set()
+    for chain, res, _name, (x, y, z), _raw in atoms:
+        if chain != tc or res in contacts:
+            continue
+        for (bx, by, bz) in binder:
+            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
+                contacts.add(res)
+                break
+
+    # Pass 2: how hard each of them touches, as a count of close heavy-atom
+    # pairs. Counting residues alone gives a marginal glancing contact the same
+    # say as a deeply buried one, which makes the conservation fraction track
+    # epitope SIZE rather than where the design actually sits. Restricted to the
+    # contact residues found above, so the extra work is small.
+    weight = {}
+    for chain, res, _name, (x, y, z), _raw in atoms:
+        if chain != tc or res not in contacts:
+            continue
+        n = 0
+        for (bx, by, bz) in binder:
+            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 <= c2:
+                n += 1
+        if n:
+            weight[res] = weight.get(res, 0) + n
+    return (sorted(((index[r], r.strip(), weight.get(r, 1)) for r in contacts)),
+            len(order))
+
+# --- end copy --------------------------------------------------------------
+
 
 try:
     import numpy as np
@@ -231,7 +314,7 @@ def main():
     (out / "complexes").mkdir(parents=True, exist_ok=True)
     prot = Path(a.proteome_dir).resolve()
 
-    hits = _cons.load_hits(Path(a.foldseek_hits), a.tm_metric, a.tm_cutoff,
+    hits = load_hits(Path(a.foldseek_hits), a.tm_metric, a.tm_cutoff,
                            a.exclude, a.top_hits or 0)
     if not hits:
         sys.exit(f"[FATAL] no proteome hit at {a.tm_metric}-TM >= {a.tm_cutoff}. "
@@ -290,7 +373,7 @@ def main():
             mc, tc = _sf.pick_chains(atoms, a.macrocycle_chain, a.target_chain)
             tca = residue_ca(atoms, tc)
             macro = [x for x in atoms if x[0] == mc]
-            epi = ([q for q, _r, _w in _cons.epitope_positions(
+            epi = ([q for q, _r, _w in epitope_positions(
                         Path(pdb), a.contact_cutoff, a.macrocycle_chain,
                         a.target_chain)[0]]
                    if a.fit_on == "epitope" else [])

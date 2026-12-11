@@ -49,8 +49,13 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 # The contact/chain logic lives in the step-8 worker; import it rather than
 # keeping a second copy that can drift. The module name starts with a digit,
 # so a plain import statement will not do.
+# This script lives in QC/ (optional annotation pass); 08_specificity_filter.py
+# does not, because the step-8 array needs it. Look beside us first, then up.
+_dep_dir = SCRIPT_DIR
+if not (_dep_dir / "08_specificity_filter.py").is_file():
+    _dep_dir = SCRIPT_DIR.parent
 _spec = importlib.util.spec_from_file_location(
-    "_spec_filter", SCRIPT_DIR / "08_specificity_filter.py")
+    "_spec_filter", _dep_dir / "08_specificity_filter.py")
 _sf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_sf)
 

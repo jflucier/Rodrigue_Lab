@@ -72,8 +72,7 @@ run it) and `04_afcycdesign_filter.py` (the job runs it) are different scripts.
 | `07_rosetta_metrics.py` | step 7's array — runs `interface_metrics.xml`, parses `score.sc` |
 | `08_specificity_filter.py` | step 8's array; also imported by 08c and 08d |
 | `08b_merge_specificity_csvs.py` | step 8, to stitch per-shard CSVs when `--workers`/`--n-shards` > 1 |
-| `08c_epitope_conservation.py` | the conservation job **and** imported by `08d_build_counter_complexes.py` for `load_hits()` / `epitope_positions()` |
-| `08d_build_counter_complexes.py` | step 8d's array — grafts each design onto the paralogs |
+| `08d_build_counter_complexes.py` | step 8d's array — grafts each design onto the paralogs. Carries verbatim copies of `load_hits()` and `epitope_positions()` from `QC/08c_epitope_conservation.py`: **change one, change the other** |
 
 `07_rosetta_metrics.py` is the one most easily mistaken for dead code: the
 generator invokes it through a `__ROSETTA_PYTHON__` placeholder, so it never
@@ -91,7 +90,7 @@ the top level readable. Call them as `${PIPE}/QC/<script>`.
 | `03h_compare_temp_arms.py` | Compares sweep arms. **Still useful on one arm**: run it on a new campaign to get that target's effective sequence space |
 | `06_prep_chai_msas.py`, `06_chai_score.py`, `06_generate_chai_tiebreak_pipeline.py`, `06b_merge_chai_csvs.py`, `06c_compare_chai_arms.py` | Step 6 retired as a tiebreaker — see "Step 6" below. Kept for control runs |
 | `07_rosetta_filter.py` | Superseded single-process stub: hard-codes a `rosetta/` subdirectory that does not exist and runs serially |
-| `08c_generate_conservation_pipeline.py` | Epitope conservation is annotation only — it is no longer a step-9 ranking input (see step 9). Its worker `08c_epitope_conservation.py` **stays in the root**, because 08d imports it |
+| `08c_generate_conservation_pipeline.py`, `08c_epitope_conservation.py` | Epitope conservation is annotation only — no longer a step-9 ranking input (see step 9). Both resolve `08_specificity_filter.py` beside themselves first, then in the parent, so they run from `QC/` |
 | `compare_pdb_input_vs_prediction.py` | Standalone debugging utility |
 
 ## Full worked run (Mcl1)
@@ -664,10 +663,12 @@ per campaign. Both modes still run, and print this evidence when they do.
 > longer a step-9 ranking input. Run it if you want a per-design epitope table
 > to read by hand; skip it otherwise and save ~8 min.
 >
-> The generator moved to `QC/`; its worker `08c_epitope_conservation.py` did
-> **not**, because `08d_build_counter_complexes.py` imports `load_hits()` and
-> `epitope_positions()` from it. The generator resolves the worker in its own
-> directory first, then the parent, so it works from either place.
+> Both the generator and its worker live in `QC/`. They still need
+> `08_specificity_filter.py`, which stays in the root because the step-8 array
+> needs it there, so each looks beside itself first and then in the parent.
+> `08d_build_counter_complexes.py` used to import `load_hits()` and
+> `epitope_positions()` from the worker; it now carries its own copies, so the
+> counter screen has no dependency on anything in `QC/`.
 
 Step 8 finds relatives of the target; it cannot say whether they would bind the
 same designs. Two paralogs at the same TM can differ completely in the groove.
