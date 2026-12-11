@@ -89,8 +89,7 @@ def read_foldsheet(path):
 def lookup_entities(folder, jobs, all_entities):
     """Find fold-sheet entities for an output folder.
 
-    Tries the exact name, then the name with any '__suffix' removed, then the longest
-    sheet name that the folder starts with. Returns (entities, exact_only); when nothing
+    Tries the exact name, then the name with the '__<last protein>' suffix removed. Returns (entities, exact_only); when nothing
     matches, returns every sequence in the sheet with exact_only=True so chains are
     still named when their sequence is in the sheet.
     """
@@ -100,13 +99,10 @@ def lookup_entities(folder, jobs, all_entities):
     base = key.split("__")[0]
     if base in jobs:
         return jobs[base], False
-    pref = [k for k in jobs if key.startswith(k)]
-    if pref:
-        return jobs[max(pref, key=len)], False
     return all_entities, True
 
 
-def name_chains(chain_seqs, entities, exact_only=False):
+def name_chains(chain_seqs, entities, exact_only=False, global_entities=None):
     """Map chain id -> protein name. Returns (names, warnings).
 
     1. Order: afast_generate_input_json assigns chain ids A, B, C... in fold-sheet order,
@@ -147,6 +143,29 @@ def name_chains(chain_seqs, entities, exact_only=False):
                 names[cid] = best
                 continue
         names[cid] = cid
+    # Chains still unnamed: look them up among every sequence in the sheet
+    if global_entities:
+        gexact = {}
+        for pname, _, seq in global_entities:
+            gexact.setdefault(seq, pname)
+        for cid, s in chain_seqs.items():
+            if names[cid] != cid:
+                continue
+            if s in gexact:
+                names[cid] = gexact[s]
+                warnings.append(f"chain {cid} ({len(s)} aa) not in this fold's sheet row; "
+                                f"named {gexact[s]} by exact match elsewhere in the sheet")
+                continue
+            same_len = [e for e in global_entities if abs(len(e[2]) - len(s)) <= 0.1 * len(s)]
+            if same_len:
+                score, best = max((difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio(), e[0])
+                                  for e in same_len)
+                if score >= 0.9:
+                    names[cid] = best
+                    warnings.append(f"chain {cid} ({len(s)} aa) not in this fold's sheet row; named "
+                                    f"{best} by {score:.0%} similarity to a sheet sequence")
+                    continue
+            warnings.append(f"chain {cid} ({len(s)} aa, starts {s[:15]}...) matches no sheet sequence")
     return names, warnings
 
 
@@ -200,7 +219,7 @@ def cross_contacts(xyz_a, xyz_b, cutoff):
     return np.concatenate(out) if out else np.empty((0, 2), dtype=int)
 
 
-def analyze_model(files, entities, args, exact_only=False):
+def analyze_model(files, entities, args, exact_only=False, global_entities=None):
     """Score every chain pair of one model."""
     structure = MMCIFParser(QUIET=True).get_structure("m", files["cif"])
     model = structure[0]
@@ -222,7 +241,8 @@ def analyze_model(files, entities, args, exact_only=False):
             "plddt": np.array([np.mean([a.get_bfactor() for a in r]) for r in residues]),
         })
 
-    names, name_warnings = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only)
+    names, name_warnings = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only,
+                                       global_entities)
     total = defaultdict(int)
     for c in chains:
         total[names[c["id"]]] += 1
@@ -474,7 +494,7 @@ def main():
             continue
         entities, exact_only = lookup_entities(folder, jobs, all_entities)
         try:
-            chains, pairs, g = analyze_model(files, entities, args, exact_only)
+            chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities)
         except Exception as e:  # keep going on a bad folder
             print(f"  ERROR {folder}: {e}")
             continue
@@ -497,7 +517,7 @@ def main():
                 if not sf:
                     continue
                 try:
-                    sch, sp, _ = analyze_model(sf, entities, args, exact_only)
+                    sch, sp, _ = analyze_model(sf, entities, args, exact_only, all_entities)
                 except Exception as e:
                     print(f"  ERROR {sd}: {e}")
                     continue

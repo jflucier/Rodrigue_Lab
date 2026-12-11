@@ -137,38 +137,10 @@ python ${PIPE}/02b_normalize_chains.py \
 
 ### 3. Sequence design + cyclization
 
-Three things bite here. Read them before launching: this stage is the longest
-in the pipeline and all three failure modes are silent.
-
-**1. The score function must carry `chainbreak`.** `03b_fastrelax_worker.py`
-declares the head-to-tail bond and adds the CUTPOINT variants, but FastRelax
-only closes what the score function charges it for. Without a `chainbreak`
-weight in `fast_relax_cyclize.xml`, rings drift open a little more each MPNN
-round and the pipeline quietly produces peptides that are not macrocycles. In
-the first Mcl1 campaign this left only 19% of the hit list closed to within
-1.5 A, with the median gap rising 2.00 → 2.55 → 2.71 → 2.74 A over rounds 1-4.
-Nothing downstream can detect it: AfCycDesign and CyclicBoltz1 both impose
-cyclic position encoding and will predict a closed macrocycle from an open
-backbone. Verify before every run:
-
-```bash
-grep -c '<Reweight scoretype="chainbreak"' ${PIPE}/fast_relax_cyclize.xml   # must print 1
-```
-
-(Match the `Reweight` element, not the bare word: the comment above it also
-says "chainbreak", so a plain `grep -c chainbreak` prints 2 and tells you
-nothing about whether the weight is actually set.)
-
-**2. There is no `--xml` option.** The generator copies
-`fast_relax_cyclize.xml` from beside itself into `<out-dir>` at generation
-time, and the jobs read that copy. A stale `${PIPE}` means a whole campaign
-run with the wrong score function.
-
-**3. Re-running into an existing `--out-dir` is a no-op.** Every task hits a
-resume guard (`round N MPNN output exists, skipping` /
-`round N already relaxed, skipping`) and returns immediately. To genuinely
-rerun, use a new `--out-dir` or delete the old one first. Note that deleting
-it orphans steps 4-7, which reference those PDBs by path.
+**Re-running into an existing `--out-dir` resumes rather than re-runs.** The
+guard checks for output files, not for changed parameters, so a different
+`--mpnn-temps` is silently ignored. Use a fresh `--out-dir`; deleting the old
+one orphans steps 4-7, which reference those PDBs by path.
 
 ```bash
 python ${PIPE}/03_generate_sequence_design_cycle_pipeline.py \
@@ -186,27 +158,27 @@ python ${PIPE}/03c_bin_by_length_round.py \
   --n-rounds 4 --csv_prefix ${BASE}/03_mpnn_outputs/Mcl1
 ```
 
-**Check closure after round 1, not after round 4.** The job chain runs all
-rounds; a bad score function is cheapest to catch early.
+**Measure the macrocycle N-to-C gap once step 3 finishes.**
 
 ```bash
-for f in ${BASE}/03_mpnn_outputs/Mcl1/*/round1/*_r1.pdb; do
-  printf '%s\t%s\n' "$(basename "$f" .pdb)" "$f"
-done > /tmp/r1.tsv
-# straight after step 3 (no hits.tsv exists yet):
 python ${PIPE}/03d_check_cyclization.py \
   --designs-dir ${OUT}/03_mpnn_outputs/Mcl1 \
   --out ${OUT}/03_mpnn_outputs/Mcl1/cyclization_Mcl1.csv
 
-# or on any design list, e.g. after step 5:
-python ${PIPE}/03d_check_cyclization.py /tmp/r1.tsv --out /tmp/r1_cyc.csv
+# or on any design list with design<TAB>pdb columns, e.g. after step 5:
+python ${PIPE}/03d_check_cyclization.py ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --out /tmp/hits_cyc.csv
 ```
 
 Expect a median near 1.3-1.5 A with most designs under 2.0. A median around
-2.0 A with only ~30% closed means the `chainbreak` weight is not in effect --
-kill the chain and fix it rather than paying for three more rounds.
+2.0 A with only ~30% closed means the rings are not actually closing: do not
+fold them, and check that `<out-dir>/fast_relax_cyclize.xml` carries a
+`chainbreak` reweight (FastRelax only closes what the score function charges
+it for). Nothing downstream detects this on its own -- AfCycDesign and
+CyclicBoltz1 both impose cyclic position encoding and will predict a closed
+macrocycle from an open backbone.
 
-`03e_recyclize.py` re-closes existing design models using only the relax half
+`QC/03e_recyclize.py` re-closes existing design models using only the relax half
 of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
 test a change to the closure protocol, and `--worst-first` puts the most open
 backbones first, where a fix has to prove itself.
