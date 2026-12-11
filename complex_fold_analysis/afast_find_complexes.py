@@ -1,0 +1,510 @@
+#!/usr/bin/env python3
+"""
+find_complexes.py
+
+Per-chain-pair interface analysis of AlphaFold 3 / AlphaFast multimer folds, and
+assembly calling: which chains in each fold actually form a complex.
+
+Why per pair?  In a 3-4 chain fold the global ipTM is an average over all chain
+pairs, so one non-binding chain drags it down and hides a real sub-complex, and a
+single strong pair can make a whole fold look good. This script scores every
+chain pair separately, decides which pairs are real interfaces, then joins chains
+into complexes (connected components of the interface graph).
+
+Per chain pair it reports
+  - pair_iptm       AF3 chain_pair_iptm (from *_summary_confidences.json)
+  - pair_pae_min    AF3 chain_pair_pae_min
+  - ipSAE           Dunbrack 2025 interface score from the full PAE matrix
+                    (*_confidences.json). Unlike ipTM it ignores residues with
+                    PAE > cutoff, so long disordered tails (e.g. AGO1/AGO2
+                    GR-rich N-termini) do not penalise a real interface.
+  - max_contact_prob  max AF3 contact probability between the two chains
+  - atom / residue contacts at --dist_cutoff, interface pLDDT, interface PAE
+
+Outputs (prefix set with -o):
+  <prefix>_pairs.tsv            one row per chain pair per fold
+  <prefix>_complexes.tsv        one row per fold: which complexes formed
+  <prefix>_pair_consensus.tsv   one row per protein pair across all folds
+                                (e.g. AGO1-F2 tested in 3 folds, interface in 2)
+
+With --all_samples, every seed/sample model is analysed too and each pair /
+assembly gets a "sample_support" fraction (how many of the 5+ models agree).
+
+Example
+  python find_complexes.py -i outputs/completed -s tofold.wave2.tsv -o wave2 --all_samples
+"""
+import os
+import csv
+import json
+import glob
+import argparse
+import difflib
+from collections import defaultdict
+
+import numpy as np
+from Bio.PDB import MMCIFParser
+
+try:
+    from scipy.spatial import cKDTree
+except ImportError:  # numpy fallback is used instead
+    cKDTree = None
+
+THREE2ONE = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C", "GLN": "Q",
+    "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I", "LEU": "L", "LYS": "K",
+    "MET": "M", "PHE": "F", "PRO": "P", "SER": "S", "THR": "T", "TRP": "W",
+    "TYR": "Y", "VAL": "V", "MSE": "M", "SEC": "U", "PYL": "O", "UNK": "X",
+}
+
+
+# --------------------------------------------------------------------------
+# Fold sheet
+# --------------------------------------------------------------------------
+def read_foldsheet(path):
+    """Return {job_name_lower: [(protein_name, copies, seq), ...]} and duplicate names."""
+    jobs, dupes = {}, []
+    with open(path) as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            name = (row.get("multimer_name") or "").strip()
+            if not name:
+                continue
+            entities, k = [], 1
+            while f"protein{k}_name" in row:
+                pname = (row.get(f"protein{k}_name") or "").strip()
+                seq = (row.get(f"protein{k}_seq") or "").strip().upper()
+                if pname and seq:
+                    nbr = (row.get(f"protein{k}_nbr") or "1").strip() or "1"
+                    entities.append((pname, int(nbr), seq))
+                k += 1
+            key = name.lower()
+            if key in jobs:
+                dupes.append(name)
+            jobs[key] = entities
+    return jobs, dupes
+
+
+def name_chains(chain_seqs, entities):
+    """Map chain id -> protein name by matching chain sequence to fold-sheet sequences."""
+    if not entities:
+        return {cid: cid for cid in chain_seqs}
+    exact = {}
+    for pname, _, seq in entities:
+        exact.setdefault(seq, pname)
+    names = {}
+    for cid, s in chain_seqs.items():
+        if s in exact:
+            names[cid] = exact[s]
+        else:  # fallback: most similar sequence
+            best = max(entities, key=lambda e: difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio())
+            names[cid] = best[0]
+    return names
+
+
+# --------------------------------------------------------------------------
+# Files
+# --------------------------------------------------------------------------
+def find_model_files(d):
+    """Find model.cif, summary_confidences.json and confidences.json in a folder."""
+    cif = glob.glob(os.path.join(d, "*model.cif"))
+    summ = glob.glob(os.path.join(d, "*summary_confidences.json"))
+    conf = [p for p in glob.glob(os.path.join(d, "*confidences.json"))
+            if not p.endswith("summary_confidences.json")]
+    if len(cif) != 1 or len(summ) != 1:
+        return None
+    return {"cif": cif[0], "summary": summ[0], "conf": conf[0] if len(conf) == 1 else None}
+
+
+# --------------------------------------------------------------------------
+# Scores
+# --------------------------------------------------------------------------
+def ipsae_one_way(pae_ab, cutoff):
+    """ipSAE A->B (Dunbrack 2025, d0 from residues of B with PAE < cutoff for each residue of A)."""
+    valid = pae_ab < cutoff
+    n0 = valid.sum(axis=1)
+    if not n0.any():
+        return 0.0
+    L = np.maximum(27.0, n0.astype(float))
+    d0 = np.maximum(1.0, 1.24 * np.cbrt(L - 15.0) - 1.8)
+    tm = 1.0 / (1.0 + (pae_ab / d0[:, None]) ** 2)
+    per_res = np.where(n0 > 0, (tm * valid).sum(axis=1) / np.maximum(n0, 1), 0.0)
+    return float(per_res.max())
+
+
+def cross_contacts(xyz_a, xyz_b, cutoff):
+    """Return array of (i_atom_a, j_atom_b) pairs within cutoff."""
+    if len(xyz_a) == 0 or len(xyz_b) == 0:
+        return np.empty((0, 2), dtype=int)
+    if cKDTree is not None:
+        pairs = cKDTree(xyz_a).query_ball_tree(cKDTree(xyz_b), cutoff)
+        out = [(i, j) for i, js in enumerate(pairs) for j in js]
+        return np.array(out, dtype=int) if out else np.empty((0, 2), dtype=int)
+    # numpy fallback with bounding-box prefilter
+    lo, hi = xyz_b.min(0) - cutoff, xyz_b.max(0) + cutoff
+    cand = np.where(np.all((xyz_a >= lo) & (xyz_a <= hi), axis=1))[0]
+    out = []
+    for s in range(0, len(cand), 500):
+        idx = cand[s:s + 500]
+        d = np.linalg.norm(xyz_a[idx, None, :] - xyz_b[None, :, :], axis=-1)
+        ii, jj = np.where(d <= cutoff)
+        out.append(np.stack([idx[ii], jj], axis=1))
+    return np.concatenate(out) if out else np.empty((0, 2), dtype=int)
+
+
+def analyze_model(files, entities, args):
+    """Score every chain pair of one model."""
+    structure = MMCIFParser(QUIET=True).get_structure("m", files["cif"])
+    model = structure[0]
+
+    chains = []  # ordered list of dicts
+    for ch in model:
+        residues = list(ch)
+        seq = "".join(THREE2ONE.get(r.get_resname(), "X") for r in residues)
+        xyz, atom_res = [], []
+        for ri, r in enumerate(residues):
+            for a in r:
+                if a.element != "H":
+                    xyz.append(a.get_coord())
+                    atom_res.append(ri)
+        chains.append({
+            "id": ch.id, "seq": seq, "residues": residues,
+            "xyz": np.array(xyz, dtype=float).reshape(-1, 3),
+            "atom_res": np.array(atom_res, dtype=int),
+            "plddt": np.array([np.mean([a.get_bfactor() for a in r]) for r in residues]),
+        })
+
+    names = name_chains({c["id"]: c["seq"] for c in chains}, entities)
+    total = defaultdict(int)
+    for c in chains:
+        total[names[c["id"]]] += 1
+    seen = defaultdict(int)
+    for c in chains:
+        p = names[c["id"]]
+        seen[p] += 1
+        c["protein"] = p
+        c["label"] = p if total[p] == 1 else f"{p}#{seen[p]}"
+
+    with open(files["summary"]) as f:
+        summ = json.load(f)
+    cp_iptm = summ.get("chain_pair_iptm")
+    cp_pae = summ.get("chain_pair_pae_min")
+
+    pae = cprob = None
+    tok_index = {}
+    if files.get("conf"):
+        with open(files["conf"]) as f:
+            conf = json.load(f)
+        pae = np.array(conf["pae"], dtype=float)
+        if conf.get("contact_probs") is not None:
+            cprob = np.array(conf["contact_probs"], dtype=float)
+        tok_chain = np.array(conf["token_chain_ids"])
+        for c in chains:
+            idx = np.where(tok_chain == c["id"])[0]
+            if len(idx) == len(c["residues"]):  # 1 token per residue for proteins
+                tok_index[c["id"]] = idx
+
+    pairs = []
+    for a in range(len(chains)):
+        for b in range(a + 1, len(chains)):
+            A, B = chains[a], chains[b]
+            row = {
+                "chain_A": A["id"], "protein_A": A["label"], "len_A": len(A["residues"]),
+                "chain_B": B["id"], "protein_B": B["label"], "len_B": len(B["residues"]),
+                "_pA": A["protein"], "_pB": B["protein"],
+            }
+            row["pair_iptm"] = _get(cp_iptm, a, b)
+            row["pair_pae_min"] = _nanmin(_get(cp_pae, a, b), _get(cp_pae, b, a))
+
+            # geometry
+            cc = cross_contacts(A["xyz"], B["xyz"], args.dist_cutoff)
+            ra = np.unique(A["atom_res"][cc[:, 0]]) if len(cc) else np.array([], int)
+            rb = np.unique(B["atom_res"][cc[:, 1]]) if len(cc) else np.array([], int)
+            res_pairs = {(A["atom_res"][i], B["atom_res"][j]) for i, j in cc}
+            row["atom_contacts"] = int(len(cc))
+            row["res_pairs"] = len(res_pairs)
+            row["iface_res_A"] = len(ra)
+            row["iface_res_B"] = len(rb)
+            row["iface_plddt"] = (round(float(np.mean(np.concatenate([A["plddt"][ra], B["plddt"][rb]]))), 1)
+                                  if len(ra) else np.nan)
+
+            # PAE-based scores
+            ia, ib = tok_index.get(A["id"]), tok_index.get(B["id"])
+            if pae is not None and ia is not None and ib is not None:
+                s_ab = ipsae_one_way(pae[np.ix_(ia, ib)], args.pae_cutoff)
+                s_ba = ipsae_one_way(pae[np.ix_(ib, ia)], args.pae_cutoff)
+                row["ipsae"] = round(max(s_ab, s_ba), 4)
+                row["ipsae_AtoB"] = round(s_ab, 4)
+                row["ipsae_BtoA"] = round(s_ba, 4)
+                if res_pairs:
+                    rp = np.array(sorted(res_pairs))
+                    vals = np.concatenate([pae[ia[rp[:, 0]], ib[rp[:, 1]]], pae[ib[rp[:, 1]], ia[rp[:, 0]]]])
+                    row["iface_pae"] = round(float(vals.mean()), 2)
+                else:
+                    row["iface_pae"] = np.nan
+                row["max_contact_prob"] = (round(float(cprob[np.ix_(ia, ib)].max()), 3)
+                                           if cprob is not None else np.nan)
+            else:
+                row.update(ipsae=np.nan, ipsae_AtoB=np.nan, ipsae_BtoA=np.nan,
+                           iface_pae=np.nan, max_contact_prob=np.nan)
+            call_edge(row, args)
+            pairs.append(row)
+
+    glob_scores = {k: summ.get(k) for k in ("iptm", "ptm", "ranking_score", "has_clash", "fraction_disordered")}
+    return chains, pairs, glob_scores
+
+
+def _get(m, i, j):
+    try:
+        v = m[i][j]
+        return round(float(v), 4) if v is not None else np.nan
+    except (TypeError, IndexError):
+        return np.nan
+
+
+def _nanmin(*v):
+    v = [x for x in v if x is not None and not np.isnan(x)]
+    return min(v) if v else np.nan
+
+
+def call_edge(row, args):
+    """Tier each pair: strong / moderate / none. strong+moderate count as an interface."""
+    enough = row["res_pairs"] >= args.min_res_contacts
+    ips, ipt = row["ipsae"], row["pair_iptm"]
+    have_ips = not np.isnan(ips)
+    if enough and have_ips and ips >= args.strong_ipsae and (np.isnan(ipt) or ipt >= args.min_pair_iptm):
+        tier = "strong"
+    elif enough and ((have_ips and ips >= args.min_ipsae) or (not np.isnan(ipt) and ipt >= args.min_pair_iptm)):
+        tier = "moderate"
+    else:
+        tier = "none"
+    row["tier"] = tier
+    row["interface"] = tier != "none"
+
+
+# --------------------------------------------------------------------------
+# Assembly
+# --------------------------------------------------------------------------
+def components(chains, pairs):
+    parent = {c["id"]: c["id"] for c in chains}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for p in pairs:
+        if p["interface"]:
+            parent[find(p["chain_A"])] = find(p["chain_B"])
+    groups = defaultdict(list)
+    for c in chains:
+        groups[find(c["id"])].append(c["id"])
+    return sorted(groups.values(), key=lambda g: (-len(g), g))
+
+
+def describe_assembly(chains, pairs):
+    label = {c["id"]: c["label"] for c in chains}
+    comps = components(chains, pairs)
+    multi = [g for g in comps if len(g) > 1]
+    single = [g[0] for g in comps if len(g) == 1]
+    edges = [p for p in pairs if p["interface"]]
+
+    out = {
+        "n_interfaces": len(edges),
+        "complexes": " | ".join(" + ".join(label[c] for c in g) for g in multi) or "none",
+        "unbound": ", ".join(label[c] for c in single) or "-",
+        "all_assembled": len(comps) == 1 and len(chains) > 1,
+        "largest_complex_size": len(comps[0]) if multi else 1,
+        "topology": "-", "weakest_link_ipsae": np.nan, "weakest_link": "-",
+    }
+    if multi:
+        big = set(multi[0])
+        e_big = [p for p in edges if p["chain_A"] in big and p["chain_B"] in big]
+        n = len(big)
+        if n == 2:
+            out["topology"] = "dimer"
+        else:
+            deg = defaultdict(int)
+            for p in e_big:
+                deg[p["chain_A"]] += 1
+                deg[p["chain_B"]] += 1
+            if len(e_big) == n * (n - 1) // 2:
+                out["topology"] = "all-to-all"
+            else:
+                hubs = [label[c] for c in big if deg[c] == n - 1]
+                out["topology"] = ("bridged via " + "/".join(hubs)) if hubs else "chain-like"
+        # The assembly is only as good as the weakest edge needed to hold it together:
+        # use the max spanning tree's minimum edge.
+        ok = [p for p in e_big if not np.isnan(p["ipsae"])]
+        if ok:
+            ok.sort(key=lambda p: -p["ipsae"])
+            par = {c: c for c in big}
+
+            def f(x):
+                while par[x] != x:
+                    x = par[x]
+                return x
+            tree = []
+            for p in ok:
+                ra, rb = f(p["chain_A"]), f(p["chain_B"])
+                if ra != rb:
+                    par[ra] = rb
+                    tree.append(p)
+            w = min(tree, key=lambda p: p["ipsae"])
+            out["weakest_link_ipsae"] = w["ipsae"]
+            out["weakest_link"] = f"{w['protein_A']}-{w['protein_B']}"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+PAIR_COLS = ["job", "chain_A", "protein_A", "chain_B", "protein_B", "tier", "interface",
+             "ipsae", "pair_iptm", "pair_pae_min", "max_contact_prob", "iface_pae", "iface_plddt",
+             "res_pairs", "iface_res_A", "iface_res_B", "atom_contacts",
+             "ipsae_AtoB", "ipsae_BtoA", "len_A", "len_B", "sample_support"]
+CPLX_COLS = ["job", "n_chains", "chains", "complexes", "unbound", "all_assembled", "topology",
+             "largest_complex_size", "weakest_link", "weakest_link_ipsae", "n_interfaces",
+             "assembly_sample_support", "n_samples", "iptm", "ptm", "ranking_score",
+             "has_clash", "fraction_disordered"]
+CONS_COLS = ["protein_A", "protein_B", "n_folds", "n_folds_interface", "best_ipsae",
+             "best_pair_iptm", "folds_with_interface", "folds_without_interface"]
+
+
+def fmt(v):
+    if isinstance(v, float):
+        return "" if np.isnan(v) else (f"{v:.4g}")
+    return v
+
+
+def write_tsv(path, rows, cols):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f, delimiter="\t")
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([fmt(r.get(c, "")) for c in cols])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-i", "--input_dir", required=True, help="AF3 outputs folder (e.g. outputs/completed)")
+    ap.add_argument("-s", "--foldsheet", help="Fold sheet TSV (names chains by protein; optional)")
+    ap.add_argument("-o", "--out_prefix", default="complexes")
+    ap.add_argument("-d", "--dist_cutoff", type=float, default=5.0, help="Heavy-atom contact cutoff, Å (5.0)")
+    ap.add_argument("--pae_cutoff", type=float, default=10.0, help="PAE cutoff for ipSAE, Å (10)")
+    ap.add_argument("--min_ipsae", type=float, default=0.3, help="ipSAE for a moderate interface (0.3)")
+    ap.add_argument("--strong_ipsae", type=float, default=0.5, help="ipSAE for a strong interface (0.5)")
+    ap.add_argument("--min_pair_iptm", type=float, default=0.5, help="chain-pair ipTM threshold (0.5)")
+    ap.add_argument("--min_res_contacts", type=int, default=5, help="min residue-residue contacts (5)")
+    ap.add_argument("--all_samples", action="store_true",
+                    help="Also score every seed-*_sample-* model and report agreement")
+    args = ap.parse_args()
+
+    jobs, dupes = ({}, [])
+    if args.foldsheet:
+        jobs, dupes = read_foldsheet(args.foldsheet)
+        for d in dupes:
+            print(f"WARNING: multimer_name '{d}' appears more than once in the fold sheet; "
+                  f"only one output folder can exist for it.")
+
+    all_pairs, all_cplx = [], []
+    folders = sorted(f for f in os.listdir(args.input_dir) if os.path.isdir(os.path.join(args.input_dir, f)))
+    print(f"Scanning {len(folders)} folders in {args.input_dir}")
+    for n, folder in enumerate(folders, 1):
+        path = os.path.join(args.input_dir, folder)
+        files = find_model_files(path)
+        if not files:
+            continue
+        entities = jobs.get(folder.lower(), [])
+        if args.foldsheet and not entities:
+            print(f"  note: {folder} not found in fold sheet; chains labelled by chain id")
+        try:
+            chains, pairs, g = analyze_model(files, entities, args)
+        except Exception as e:  # keep going on a bad folder
+            print(f"  ERROR {folder}: {e}")
+            continue
+        if len(chains) < 2:
+            continue
+        asm = describe_assembly(chains, pairs)
+
+        # Agreement across seed/sample models
+        n_samp, asm_hits = 0, 0
+        support = defaultdict(int)
+        if args.all_samples:
+            for sd in sorted(glob.glob(os.path.join(path, "seed-*_sample-*"))):
+                sf = find_model_files(sd)
+                if not sf:
+                    continue
+                try:
+                    sch, sp, _ = analyze_model(sf, entities, args)
+                except Exception as e:
+                    print(f"  ERROR {sd}: {e}")
+                    continue
+                n_samp += 1
+                for p in sp:
+                    if p["interface"]:
+                        support[(p["chain_A"], p["chain_B"])] += 1
+                if describe_assembly(sch, sp)["complexes"] == asm["complexes"]:
+                    asm_hits += 1
+
+        for p in pairs:
+            p["job"] = folder
+            if n_samp:
+                p["sample_support"] = f"{support[(p['chain_A'], p['chain_B'])]}/{n_samp}"
+            all_pairs.append(p)
+
+        all_cplx.append({
+            "job": folder, "n_chains": len(chains),
+            "chains": ", ".join(f"{c['id']}:{c['label']}" for c in chains),
+            **asm,
+            "assembly_sample_support": f"{asm_hits}/{n_samp}" if n_samp else "",
+            "n_samples": n_samp or "",
+            **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in g.items()},
+        })
+        if n % 50 == 0:
+            print(f"  {n}/{len(folders)}")
+
+    # Rank folds: fully assembled first, then bigger complexes, then by weakest link
+    all_cplx.sort(key=lambda r: (not r["all_assembled"], -r["largest_complex_size"],
+                                 -(r["weakest_link_ipsae"] if not np.isnan(r["weakest_link_ipsae"]) else -1)))
+    all_pairs.sort(key=lambda r: (r["job"], -(r["ipsae"] if not np.isnan(r["ipsae"]) else -1)))
+
+    # Consensus by protein pair across folds (best copy-pair per fold)
+    best = {}
+    for p in all_pairs:
+        key = tuple(sorted((p["_pA"], p["_pB"])))
+        k2 = (key, p["job"])
+        sc = p["ipsae"] if not np.isnan(p["ipsae"]) else -1
+        if k2 not in best or sc > best[k2][0]:
+            best[k2] = (sc, p)
+    cons = defaultdict(lambda: {"n_folds": 0, "n_folds_interface": 0, "best_ipsae": np.nan,
+                                "best_pair_iptm": np.nan, "yes": [], "no": []})
+    for (key, job), (sc, p) in best.items():
+        c = cons[key]
+        c["n_folds"] += 1
+        if p["interface"]:
+            c["n_folds_interface"] += 1
+            c["yes"].append(job)
+        else:
+            c["no"].append(job)
+        if np.isnan(c["best_ipsae"]) or sc > c["best_ipsae"]:
+            c["best_ipsae"] = p["ipsae"]
+        if np.isnan(c["best_pair_iptm"]) or (p["pair_iptm"] > c["best_pair_iptm"]):
+            c["best_pair_iptm"] = p["pair_iptm"]
+    cons_rows = [{"protein_A": k[0], "protein_B": k[1], **{x: v[x] for x in
+                  ("n_folds", "n_folds_interface", "best_ipsae", "best_pair_iptm")},
+                  "folds_with_interface": ",".join(sorted(v["yes"])) or "-",
+                  "folds_without_interface": ",".join(sorted(v["no"])) or "-"}
+                 for k, v in cons.items()]
+    cons_rows.sort(key=lambda r: (-r["n_folds_interface"] / r["n_folds"],
+                                  -(r["best_ipsae"] if not np.isnan(r["best_ipsae"]) else -1)))
+
+    write_tsv(f"{args.out_prefix}_pairs.tsv", all_pairs, PAIR_COLS)
+    write_tsv(f"{args.out_prefix}_complexes.tsv", all_cplx, CPLX_COLS)
+    write_tsv(f"{args.out_prefix}_pair_consensus.tsv", cons_rows, CONS_COLS)
+    n_full = sum(r["all_assembled"] for r in all_cplx)
+    print(f"\nDone. {len(all_cplx)} multimer folds analysed; {n_full} fully assembled.")
+    print(f"  {args.out_prefix}_complexes.tsv / _pairs.tsv / _pair_consensus.tsv")
+
+
+if __name__ == "__main__":
+    main()
