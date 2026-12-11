@@ -76,14 +76,36 @@ def read_foldsheet(path):
                     nbr = (row.get(f"protein{k}_nbr") or "1").strip() or "1"
                     entities.append((pname, int(nbr), seq))
                 k += 1
-            key = name.lower()
+            # afast_generate_input_json names outputs "<multimer_name>__<last protein>",
+            # with commas replaced by "_"
+            key = name.lower().replace(",", "_")
             if key in jobs:
                 dupes.append(name)
             jobs[key] = entities
     return jobs, dupes
 
 
-def name_chains(chain_seqs, entities):
+def lookup_entities(folder, jobs, all_entities):
+    """Find fold-sheet entities for an output folder.
+
+    Tries the exact name, then the name with any '__suffix' removed, then the longest
+    sheet name that the folder starts with. Returns (entities, exact_only); when nothing
+    matches, returns every sequence in the sheet with exact_only=True so chains are
+    still named when their sequence is in the sheet.
+    """
+    key = folder.lower()
+    if key in jobs:
+        return jobs[key], False
+    base = key.split("__")[0]
+    if base in jobs:
+        return jobs[base], False
+    pref = [k for k in jobs if key.startswith(k)]
+    if pref:
+        return jobs[max(pref, key=len)], False
+    return all_entities, True
+
+
+def name_chains(chain_seqs, entities, exact_only=False):
     """Map chain id -> protein name by matching chain sequence to fold-sheet sequences."""
     if not entities:
         return {cid: cid for cid in chain_seqs}
@@ -94,6 +116,8 @@ def name_chains(chain_seqs, entities):
     for cid, s in chain_seqs.items():
         if s in exact:
             names[cid] = exact[s]
+        elif exact_only:
+            names[cid] = cid
         else:  # fallback: most similar sequence
             best = max(entities, key=lambda e: difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio())
             names[cid] = best[0]
@@ -150,7 +174,7 @@ def cross_contacts(xyz_a, xyz_b, cutoff):
     return np.concatenate(out) if out else np.empty((0, 2), dtype=int)
 
 
-def analyze_model(files, entities, args):
+def analyze_model(files, entities, args, exact_only=False):
     """Score every chain pair of one model."""
     structure = MMCIFParser(QUIET=True).get_structure("m", files["cif"])
     model = structure[0]
@@ -172,7 +196,7 @@ def analyze_model(files, entities, args):
             "plddt": np.array([np.mean([a.get_bfactor() for a in r]) for r in residues]),
         })
 
-    names = name_chains({c["id"]: c["seq"] for c in chains}, entities)
+    names = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only)
     total = defaultdict(int)
     for c in chains:
         total[names[c["id"]]] += 1
@@ -399,9 +423,15 @@ def main():
                     help="Also score every seed-*_sample-* model and report agreement")
     args = ap.parse_args()
 
-    jobs, dupes = ({}, [])
+    jobs, dupes, all_entities = ({}, [], [])
     if args.foldsheet:
         jobs, dupes = read_foldsheet(args.foldsheet)
+        seen_seq = set()
+        for ents in jobs.values():
+            for pname, _, seq in ents:
+                if seq not in seen_seq:
+                    seen_seq.add(seq)
+                    all_entities.append((pname, 1, seq))
         for d in dupes:
             print(f"WARNING: multimer_name '{d}' appears more than once in the fold sheet; "
                   f"only one output folder can exist for it.")
@@ -414,16 +444,18 @@ def main():
         files = find_model_files(path)
         if not files:
             continue
-        entities = jobs.get(folder.lower(), [])
-        if args.foldsheet and not entities:
-            print(f"  note: {folder} not found in fold sheet; chains labelled by chain id")
+        entities, exact_only = lookup_entities(folder, jobs, all_entities)
         try:
-            chains, pairs, g = analyze_model(files, entities, args)
+            chains, pairs, g = analyze_model(files, entities, args, exact_only)
         except Exception as e:  # keep going on a bad folder
             print(f"  ERROR {folder}: {e}")
             continue
         if len(chains) < 2:
             continue
+        unnamed = [c["id"] for c in chains if c["label"] == c["id"]]
+        if args.foldsheet and unnamed:
+            print(f"  note: {folder}: chain(s) {','.join(unnamed)} not matched to any fold-sheet "
+                  f"sequence; labelled by chain id")
         asm = describe_assembly(chains, pairs)
 
         # Agreement across seed/sample models
@@ -435,7 +467,7 @@ def main():
                 if not sf:
                     continue
                 try:
-                    sch, sp, _ = analyze_model(sf, entities, args)
+                    sch, sp, _ = analyze_model(sf, entities, args, exact_only)
                 except Exception as e:
                     print(f"  ERROR {sd}: {e}")
                     continue
