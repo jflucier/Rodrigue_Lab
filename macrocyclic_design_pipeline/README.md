@@ -183,13 +183,18 @@ of this step (no ProteinMPNN, sequences unchanged). It is the cheap way to
 test a change to the closure protocol, and `--worst-first` puts the most open
 backbones first, where a fix has to prove itself.
 
+<a name="tempsweep"></a>
+
 ### 3g/3h. MPNN temperature sweep (is diversity free?) — `QC/`
 
 > **Settled; retired to `QC/`.** The answer is baked into `--mpnn-temps`'
 > default. Re-run only to re-test temperature on a new target. `03h` alone is
 > still worth one run per campaign — see the single-arm note at the end.
 
-03f removes duplicates after the fact. This asks whether fewer need to be made.
+03f removes duplicates after the fact — see
+[3f. Deduplicate before folding](#3f-deduplicate-before-folding) below for what
+they cost and where they come from. This section asks the other question:
+whether fewer need to be made in the first place.
 
 **The lever is the temperature LIST, not "the temperature".** Step 3 asks
 ProteinMPNN for `--num-seq-per-temp` samples at each of `--mpnn-temps`, and its
@@ -212,9 +217,23 @@ Mcl1 backbones, against the old ladder:
 | effective sequence space S | ~16,900 | ~33,800 (P = 0.004) |
 | projected duplicates at 20k designs | 59% | 30% |
 
-Per-design uniqueness (`uniq/des`) differs by only 1.3% and is **not** the
-metric to read — at N ≈ 1,000 collisions are rare in every arm, so that ratio
-sits near 1.0 regardless. Read the effective-sequence-space block in 03h.
+**Do not judge the arms by `uniq/des`.** 03h prints that column — the fraction
+of a run's designs that are distinct rings — and on the sweep it read 0.975,
+0.986 and 0.988. A 1.3% spread looks like "no difference", and that reading is
+wrong.
+
+The ratio cannot tell the arms apart at this size. Duplicates arise from
+collisions, and collisions scale as N²: with only ~900 designs per arm there
+are few of them whatever the sampling temperature, so the fraction sits near
+1.0 for every arm. It would spread out at campaign scale — which is exactly
+when it is too late to act on.
+
+The duplicate *count* does separate them, once read through
+collisions ≈ N²/(2S). Baseline produced 21 duplicates in 843 designs; `warm`
+produced 13 in 938. More designs and fewer collisions means a larger space to
+draw from: about twice as large, which is the `S` row in the table above. 03h
+reports this under **effective sequence space**, with a P-value for whether
+the arms differ at all. That block is the one to read.
 
 Pass `--mpnn-temps '0.0001 0.02 0.04 0.06 0.08 0.10 0.12 0.14'` to reproduce a
 pre-2026-12 run. 03g's `baseline` arm stays pinned to that ladder for exactly
@@ -314,6 +333,21 @@ separate entry, and ProteinMPNN can give the same answer for similar
 backbones, so duplicates arrive at step 4 and get folded, scored and grafted
 twice.
 
+**Folding the same sequence twice buys nothing.** AfCycDesign is deterministic
+for a given sequence and cyclic encoding, so the second copy returns the same
+iPAE, the same RMSD and the same pose — it is pure spend, repeated again by
+CyclicBoltz1 in step 5, Rosetta in step 7 and once per paralog in step 8d.
+That is why this runs before step 4 rather than at the end.
+
+**It rotates to compare, not to rewrite.** `designs_unique.tsv` carries
+`design<TAB>pdb` and no sequence at all, so nothing downstream ever sees a
+rotated sequence: step 4 reads the PDB, whose residue order is untouched. The
+rotated form appears only as the `ring` column of `dedup_report.csv`, where it
+serves as the equivalence key. Rotating a sequence here would desynchronise it
+from its own structure. Canonicalisation to Ser+1 as an *output* happens in
+step 9, where the ordered construct is defined and there is no structure left
+to contradict.
+
 ```bash
 python ${PIPE}/03f_dedup_designs.py \
   --designs-dir ${OUT}/03_mpnn_outputs/Mcl1 \
@@ -321,9 +355,20 @@ python ${PIPE}/03f_dedup_designs.py \
 # then feed designs_unique.tsv to step 4
 ```
 
-Measured on the Mcl1 campaign: **5,606 designs collapse to 4,431 distinct
-rings**. The 1,175 redundant ones consumed about **21% of every GPU and CPU
-hour in steps 4 to 8** — on the counter-screen alone, ~20 of 97.6 core-hours.
+**Where the numbers below come from.** 03f was written after the Mcl1
+campaign had already run, so it could not be used in its proper place. The
+measurement was made retrospectively on that campaign's *final* list — the
+5,606 consensus hits that survived steps 4 and 5 — not on the raw step-3
+output it would normally see. On that list, **5,606 designs collapse to 4,431
+distinct rings**: 1,175 were redundant, and they had already been folded,
+scored and grafted, costing about **21% of every GPU and CPU hour in steps 4
+to 8** — on the counter-screen alone, ~20 of 97.6 core-hours.
+
+Run in its intended place the saving is larger, because the duplicates are
+removed before any of that spend rather than counted after it. The 21% is
+therefore a floor, and it is specific to a 5,606-design list: duplicates grow
+as N², so the fraction rises with campaign size (see the projection table in
+[3g/3h](#tempsweep)).
 
 Where they came from:
 
@@ -341,15 +386,30 @@ task logs the running count).
 
 The representative of a duplicate group is the **best-cyclised** copy —
 smallest N-to-C distance — with ties going to the earliest round.
-`--keep earliest-round` reverses that. Designs with no nucleophile cannot be
-spliced and are reported but left out of `designs_unique.tsv`. Nothing is
-deleted: `dedup_report.csv` lists every design, its ring, and which
-representative absorbed it.
+`--keep earliest-round` reverses that. Nothing is deleted: `dedup_report.csv`
+lists every design, its ring, and which representative absorbed it.
 
-Diversity is not the problem this solves. The campaign had **3,298 distinct
-backbones producing 4,431 distinct rings**, 1.34 unique sequences per
-backbone; the 30,000 → 3,298 collapse happened in the filtering stages, not
-through sequence duplication.
+**A missing or repeated nucleophile is an upstream failure, not a filter.**
+Step 3 accepts a sequence only if it contains exactly one Ser, so in a healthy
+run 03f should never meet a design with none or with several. If it reports
+either, it does so as an `[ERROR]` naming step 3: the constraint there did not
+hold, and the MPNN selection in
+`03_generate_sequence_design_cycle_pipeline.py` needs checking before the
+campaign is trusted. Zero-Ser designs are also excluded from
+`designs_unique.tsv` since they cannot be spliced, and multi-Ser designs are
+rotated to the *first* Ser, which may not be the junction you want — but in
+both cases the exclusion is the smaller problem. Treat a non-zero count here
+as a reason to stop, not as routine attrition.
+
+**This is not a diversity problem.** It is tempting to read the 30,000
+backbones requested at step 1 against the 4,431 distinct rings at the end and
+conclude that sequence duplication destroyed the library. It did not. Those
+4,431 rings came from 3,298 distinct backbones — 1.34 unique rings per
+backbone, so each backbone contributed close to one distinct molecule. The
+30,000 → 3,298 collapse is attrition through the step-3, 4 and 5 filters:
+backbones that produced nothing, or whose designs failed cyclisation, iPAE,
+RMSD or the AfCycDesign/CyclicBoltz1 pose agreement. Deduplication is about
+not paying twice for the same molecule, not about recovering lost diversity.
 
 ### 4. AfCycDesign filter
 
@@ -400,7 +460,15 @@ python ${PIPE}/05b_merge_cyclicboltz_csvs.py \
 
 Produces `consensus_hits.csv` (AfCycDesign and CyclicBoltz1 agree on the
 binder pose within 2 Å) and `tiebreak_candidates.csv` (they don't).
-**`consensus_hits.csv` is the hit list.** For Mcl1: 4,864 hits.
+**`consensus_hits.csv` is the hit list.** For Mcl1: 5,606 hits.
+
+Three different counts get attached to this file, so they are worth keeping
+apart: **5,606** rows (the hits), **4,850** distinct exact sequences, and
+**4,431** distinct *rings* once each sequence is rotated to its Ser. The last
+is the number of distinct molecules, and the 419-sequence gap between it and
+the second is the rotation-equivalence that [3f](#3f-deduplicate-before-folding)
+exists to collapse — those pairs look different as strings and are the same
+macrocycle.
 
 **Pass `--afcyc-csv`.** CyclicBoltz1's task CSVs carry only its own numbers
 (`rmsd_binder`, `iptm`, `confidence_score`), so without this flag the consensus
@@ -417,7 +485,26 @@ because a bare `rmsd` would be ambiguous beside `rmsd_binder` and
 The join is left-outer on design id: a design with no step-4 row (or a step-4
 `ERROR` row) keeps empty values and is counted in the printed match rate.
 
-### 6. Final hit list
+### 6. Final hit list — DEPRECATED, skip it
+
+> **Do not run this in a campaign.** It merges step-6 output, and step 6 is
+> retired: Chai-1 cannot resolve the AfCycDesign/CyclicBoltz1 disagreements it
+> was built to arbitrate. On a positive control of 100 designs where both
+> existing predictors already agree, Chai-1 recovered the pose in 4/100
+> (median RMSD 9.20 Å), and declaring the macrocycle as a covalent bond did
+> not help (3/100) — it has no cyclic position encoding. The full control,
+> statistics and reasoning are in
+> [Step 6 (Chai-1 tiebreak): retired](#step-6-chai-1-tiebreak-retired).
+>
+> **Go straight from `05b` to step 7**, with `consensus_hits.csv` as the hit
+> list. Step 7 reads it directly; nothing downstream needs a step-6 merge, and
+> `07b` no longer expects one.
+>
+> The scripts stay in `QC/` because the control is worth repeating on a new
+> target — Chai-1 may do better on a different fold — and `06c_compare_chai_arms.py`
+> is what measures that. Treat a run of them as an experiment, not a stage.
+
+If you are repeating that control, this is the merge step:
 
 ```bash
 python ${PIPE}/QC/06b_merge_chai_csvs.py \
@@ -426,52 +513,73 @@ python ${PIPE}/QC/06b_merge_chai_csvs.py \
   --afcyc-csv ${BASE}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv
 ```
 
-Writes `final_consensus_hits.csv` (one row per design, carrying the step-04,
-step-05 and step-06 metrics side by side) and `final_unique_sequences.csv`
-(one row per distinct sequence, best design kept, with `n_designs` /
-`n_rounds` / `designs` recording multiplicity). For Mcl1: 4,885 designs →
-4,296 unique sequences.
-
-If step 6 was never run, skip this and take `consensus_hits.csv` directly.
+It writes `final_consensus_hits.csv` (one row per design, step-04, step-05 and
+step-06 metrics side by side) and `final_unique_sequences.csv` (one row per
+distinct sequence, best design kept, with `n_designs` / `n_rounds` / `designs`
+recording multiplicity). The figures once quoted here — 4,885 designs → 4,296
+unique sequences — predate the campaign's final re-run and do not match the
+current `consensus_hits.csv` (5,606 hits); they are left out rather than
+restated, since nothing uses this path.
 
 ### 7. Rosetta interface metrics
 
 ```bash
 python ${PIPE}/07_generate_rosetta_pipeline.py \
-  --designs-csv ${BASE}/06_chai_outputs/Mcl1/final_consensus_hits.csv \
+  --designs-csv ${BASE}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --cboltz-out ${BASE}/05_cyclicboltz_outputs/Mcl1 \
   --out-dir ${BASE}/07_rosetta_outputs/Mcl1 \
   --rosetta-sif ${PIPE}/containers/rosetta_pyrosetta.sif \
-  --max-designs 20 --chunk-size 20 --workers 16 --queue 'gh-preempt-low'
+  --engine pyrosetta \
+  --chunk-size 2000 --workers 55 --queue 'gh-bio,gh-preempt-low'
 
-bash ${BASE}/07_rosetta_outputs/Mcl1/submit_rosetta.sh 1-1   # smoke test first
+bash ${BASE}/07_rosetta_outputs/Mcl1/submit_rosetta.sh
 
 python ${PIPE}/07b_merge_rosetta_csvs.py ${BASE}/07_rosetta_outputs/Mcl1 \
-  --expected-tasks 1 \
   --cboltz-csv ${BASE}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --afcyc-csv ${BASE}/04_afcycdesign_outputs/Mcl1/afcyc_filter_summary.csv
 ```
 
-With step 6 retired there is no `06b` output to join against, so `07b` does the
-join itself: `--cboltz-csv` brings the sequence, round and CyclicBoltz1 metrics,
-`--afcyc-csv` the iPAE / RMSD / pLDDT, under the same column names `06b` used.
-(`--hits-csv final_consensus_hits.csv` still works if a step-6 run exists.)
-`--select` needs `ipae_afcyc`, so it needs `--afcyc-csv`.
+The generator takes the hit list (`--designs-csv`) and the step-5 output
+directory (`--cboltz-out`, where the structures live), splits the designs into
+chunks of `--chunk-size` and writes one SLURM array task per chunk, each
+forking `--workers` single-threaded Rosetta processes.
+
+The array tasks write `logs/rosetta_task*.csv`; `07b` merges them into
+`rosetta_metrics.csv` and joins the per-design context onto each row:
+`--cboltz-csv` brings the sequence, round and CyclicBoltz1 metrics,
+`--afcyc-csv` the iPAE / RMSD / pLDDT. Both are optional — without them you
+get the Rosetta columns alone — but `--select` needs `ipae_afcyc`, so it needs
+`--afcyc-csv`.
 
 **This is a measurement step, not a filter.** It computes ddG, SAP and CMS for
-every design and writes `rosetta_metrics.csv` with the full distribution;
-`07b` prints the quartiles so you can choose cutoffs for *your* target, as the
-paper did per target (Supplementary Fig. 4). Pass `--select` to `07b` to also
-write `rosetta_selection.csv`, which reproduces the paper's union of two
-candidate lists — one passing the Rosetta cutoffs, one passing an iPAE cutoff
-— with a `selection` column recording which (`rosetta` / `ipae` / `both`).
+every design. Nothing is dropped for scoring badly:
+
+- `rosetta_metrics.csv` — **always written, every design that scored**, sorted
+  by ddG, with no cutoff applied. This is the file step 9 reads.
+- `rosetta_errors.csv` — only if some design failed outright, with the error
+  text. `07b` also prints the error kinds by frequency.
+- `rosetta_selection.csv` — **only with `--select`**. An additional, filtered
+  file; it does not change `rosetta_metrics.csv`.
+
+So without `--select` you get every design with its measurements and no
+candidate list, which is the normal campaign path — step 9 does the ranking
+and selection, using the full distribution rather than a pre-cut subset.
+`07b` prints the ddG / SAP / CMS quartiles either way, so you can choose
+cutoffs for *your* target as the paper did per target (Supplementary Fig. 4).
+
+`--select` reproduces the paper's union of two candidate lists — one passing
+the Rosetta cutoffs, one passing an iPAE cutoff — keeping designs that pass
+either, with a `selection` column recording which (`rosetta` / `ipae` /
+`both`). It needs `ipae_afcyc`, so pass `--afcyc-csv` with it; without that
+column the union collapses to the Rosetta cutoffs alone.
 
 **CPU only** — no `--gres=gpu`, unlike steps 1 and 3–6. Rosetta is
 single-threaded, so `--workers` is one process per core and `--cpus` defaults
 to `1 × workers`. ddG uses `repeats=5` with a relax mover, so budget minutes
-per design: run the `--max-designs 20` smoke test above, read the median from
-`07b`'s `time` line, and size `--chunk-size` and `--time` from that before
-launching the full ~4,900.
+per design. On an unfamiliar target, size the job first: add
+`--max-designs 20 --chunk-size 20` to the generator, submit, read the median
+from `07b`'s `time` line, then regenerate at full size. On Mcl1's 5,606 hits
+the settings above were enough and no sizing run was needed.
 
 `--pdb-source design` (default) scores the relaxed, cyclized design models
 from step 03 via `hits.tsv` — the "designed target macrocycle complexes" of
@@ -503,13 +611,28 @@ values in the hundreds against a `< 35` cutoff.
 Everything step 8 produces lives under one root, one subdirectory per target.
 **Pass `--out-dir <out>/08_specificity/<target>` and the generators add the
 `target/` or `counter/` leaf themselves** — passing the full path works too, and
+**Which design list, and why both arguments.** `--hits-tsv` points at
+`05_cyclicboltz_outputs/<target>/hits.tsv`, which step 5's *generator* writes
+before CyclicBoltz runs: it is every design that passed step 4, 7,987 on Mcl1.
+It supplies the design→PDB paths. `--designs-csv` then restricts that set to
+the designs listed in `consensus_hits.csv` — the 5,606 that survived the
+pose-agreement check — so step 8 reports on the same designs 8d later grafts.
+Both are needed: the TSV has the paths, the CSV has the membership.
+
+Without `--designs-csv` you get 7,987 rows instead of 5,606, which is where
+the older figures in this section come from. It costs almost nothing either
+way: in `--query target` mode Foldseek runs **one shared query** — the target
+chain — for the entire campaign, so the design count sets the number of rows
+in `specificity.csv`, not the amount of searching. Restricting the list keeps
+every stage of step 8 on one denominator rather than saving time.
+
 `--no-subdir` opts out:
 
 ```
 08_specificity/<target>/
     target/     the Foldseek search: specificity.csv, foldseek_hits.tsv,
                 queries/, logs/, params.json
-                ... and 8c's epitope_conservation*.csv, which reads them
+                (QC/8c, if you run it, adds epitope_conservation*.csv here)
     counter/    8d's complexes/, hits.tsv, designs.csv, graft_report.csv
                 counter/rosetta/   step 7 on those complexes
                 counter_screen_gap.csv   from 8e
@@ -539,6 +662,7 @@ echo "excluding: ${X}"
 
 python ${PIPE}/08_generate_specificity_pipeline.py \
   --hits-tsv ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --designs-csv ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
   --proteome-dir ${G} \
   --out-dir ${OUT}/08_specificity/Mcl1 \
   --sif ${PIPE}/containers/foldseek_gh200.sif \
@@ -607,6 +731,8 @@ the failure is fundamental rather than a tuning problem.
 Same designs, same human proteome:
 
 * default prefilter: **31 hits across 7,987 queries**, 0 designs flagged
+  (7,987 is `hits.tsv` — everything that passed step 4 — not the 5,606
+  consensus hits; see the note under "Which design list" below)
 * exhaustive (`--prefilter-mode 2`), one design, ranked by query-TM:
 
 | rank of 23,586 | hit | query-TM |
@@ -616,10 +742,27 @@ Same designs, same human proteome:
 | **849** | **Q07820 Mcl1 — the protein the patch was cut from** | 0.425 |
 | 13,686 | Q07812 Bax | 0.321 |
 
-A 27-residue discontinuous contact patch cannot find its own parent structure.
-It superposes onto almost anything with a couple of helices, so TM carries no
-signal at that size. Foldseek's k-mer prefilter rejecting these queries was a
-symptom; bypassing it only exposes the saturation.
+Read the bolded row first: the query is a patch cut out of Mcl1, and Mcl1
+itself came 849th. Nearly a thousand unrelated proteins matched the patch
+better than the protein it came from.
+
+The reason is size. At 27 residues, and discontinuous at that, the patch is
+little more than a few fragments of helix. The problem is **not** that it
+fails to align — it aligns to almost everything. It is that aligning stops
+meaning anything: a fragment that short superposes about as well onto an
+unrelated protein as onto its own parent, so the scores all land in the same
+narrow band (top fifteen 0.53–0.60, Mcl1 0.425) and a high TM no longer
+indicates relatedness. TM-score needs enough structure to tell one fold from
+another, and this query does not carry it.
+
+That also explains the first bullet. Foldseek normally screens candidates with
+a fast k-mer match and only structurally aligns the survivors; here the screen
+discarded nearly everything and the search returned 31 hits, which looks like
+a prefilter tuned too aggressively. `--prefilter-mode 2` turns the screen off
+and aligns every query against every structure in the database. The search
+then returns 11.7 million alignments — and sorting those by query-TM gives
+exactly the table above. The prefilter was not withholding a better answer;
+it was hiding the fact that there was no answer to find.
 
 There is also no per-design signal to look for in the first place: all designs
 in a campaign share one epitope on one target, so the question has one answer
@@ -684,31 +827,37 @@ so the two differ.
 `--tm-cutoff` are ignored, and `--exclude` takes the target's own accession —
 without it the target matches itself and every epitope residue looks conserved.
 
-**This requires the alignment columns** (`qstart..taln`) in `foldseek_hits.tsv`,
-added to step 8 on 2026-12-08. An older search has 7 columns and the script
-says so; re-run step 8, it takes seconds.
-
 Conservation is a prioritisation signal, not a verdict — a shared groove makes
-binding plausible, not certain. Tier 2 below measures it.
+binding plausible, not certain. The counter-screen below measures it directly,
+which is why this step is annotation rather than a campaign stage.
 
-#### 8d/8e. Counter-screen (tier 2): ddG on the paralogs
+#### 8d/8e. Counter-screen: ddG on the paralogs
 
-The specificity work is a three-tier funnel, each tier an order of magnitude
-more expensive and an order of magnitude smaller:
+**This is the campaign's specificity measurement.** 8d grafts every design onto
+every paralog step 8 found, step 7 scores those complexes, and 8e turns the
+result into a per-design selectivity gap. It runs on every design × every
+paralog, so the complex count is the product of the two: on Mcl1, **5,606
+consensus hits × 12 paralogs above the TM cutoff = 67,272 complexes**, each
+one grafted and then scored by step 7. That took 97.6 core-hours, about **8
+core-hours per paralog** — so the cost scales linearly with how many relatives
+step 8 finds, and a target with 30 paralogs instead of 12 costs two and a half
+times as much for the same design count.
 
-| tier | what | cost | scope |
-|---|---|---|---|
-| 1 | 8c burial-weighted conservation | free | every design |
-| 2 | **8d graft + step 7 + 8e gap** | ~8 core-h per paralog per 5,606 designs | every design × every paralog |
-| 3 | full AfCycDesign/CyclicBoltz co-folding | GPU hours | the few dozen finalists |
+Two things sit either side of it and are *not* campaign stages. `QC/8c`
+conservation is cheaper but only proxies the same question from sequence
+identity, so the counter-screen supersedes it. Re-folding the finalists with
+AfCycDesign or CyclicBoltz1 against each paralog would be the stronger
+measurement, but costs GPU hours and **is not implemented** — there is no
+script for it. If you want it, it is a manual step 4/5 run on hand-built
+design-plus-paralog inputs.
 
 **Steps 7 and 8 annotate; they do not filter.** Every design that reaches them
-gets a ddG, a SAP, a CMS, a conservation fraction and a selectivity gap. The
+gets a ddG, a SAP, a CMS and a selectivity gap. The
 ranking and cutoffs belong to the final clustering stage, which can then be
 re-run with different weights without recomputing any of this. `07b --select`
 exists for exploring the distributions, not as a gate in the pipeline.
 
-Tier 2 needs **no structure prediction**. Step 8 already aligned the target to
+The counter-screen needs **no structure prediction**. Step 8 already aligned the target to
 each paralog residue by residue; those matched CA pairs give a Kabsch transform,
 and applying it to the macrocycle lands the design on the paralog in its bound
 orientation. The result is an ordinary two-chain complex, which step 7 scores
@@ -765,7 +914,7 @@ Residual positive ddG is expected and is not a bug: `interface_metrics.xml`
 repacks and minimises side chains but never moves backbone — deliberately, since
 that is the protocol the target run used and changing it would make the two
 incomparable. A paralog whose groove differs at the backbone level simply cannot
-host the macrocycle in this pose, which is exactly what tier 2 is asking.
+host the macrocycle in this pose, which is exactly what the screen asks.
 
 **The fit is local, not global** (`--fit-on epitope`, the default). Superposing
 on all aligned positions minimises whole-chain RMSD, which at TM 0.85 still
@@ -823,28 +972,42 @@ Four things this establishes:
    own.** Of the 12 Foldseek hits, the large non-Bcl-2 proteins are the worst
    case for almost nobody — SEC31A (O94979) and O95104 for 4 designs each, and
    BCL2A1, Bcl-w and Q8NEK8 for none. Nothing told the pipeline which hits were
-   genuine; ddG did it.
-4. **The liability is BCL2, not Bcl-xL.** P10415 is the worst case for 2,119
+   genuine; ddG did it. (Gene names for O95104 and Q8NEK8 are in
+   `<proteome-dir>/accessions.tsv`, which 08_resolve_accession.py caches.)
+4. **The liability is BCL2, not Bcl-xL.** BCL2 is the worst case for 2,119
    designs against Bcl-xL's 481, with BCL2L13 (1,191) and BCL2L10 (1,168) next.
    So the gap is a genuine multi-paralog score rather than a disguised Bcl-xL
    metric — which is not what the Mcl1 selectivity literature would predict.
-
-Measured 2026-12-09.
 
 **The approximation:** the macrocycle keeps the pose it adopted on the target,
 and only step 7's FastRelax moves anything. That is standard cross-docking
 practice and it is a *ranking*, not a verdict — it cannot find a paralog that
 binds the same macrocycle in a different mode. Designs in the middle of the
-distribution are the ones that deserve tier 3; designs at the extremes rarely
-change their verdict.
+distribution are the ones where re-folding the complex would actually change
+the answer; designs at the extremes rarely move.
+
+**`--designs-csv` is `rosetta_metrics.csv`, not the consensus list.** 8e
+computes the gap as `ddG(paralog) - ddG(target)`, so a design with no target
+ddG yields nothing whatever you do with it. Filtering on the file that *has*
+the target ddGs means a design whose step-7 job errored is never grafted,
+instead of being grafted against every paralog and then dropped at 8e. With
+`07b` reporting `errors 0` the two lists are identical; they diverge only when
+step 7 fails on something.
 
 Needs numpy (for the Kabsch fit), so pass `--sif` if your compute nodes lack it.
 
 **Disk.** Each complex is a paralog plus a macrocycle, ~150 KB. 5,606 designs ×
 12 paralogs is about 10 GB under `complexes/`. They regenerate from the
 alignment in minutes, so delete them once step 7 has scored them. Raise step 7's
-`--chunk-size` (1000 rather than the default 200) so 67k complexes become ~67
-array tasks instead of ~337 — per-task PyRosetta startup is the only fixed cost.
+`--chunk-size` (2000 rather than the default 200) so 67,272 complexes become 34
+array tasks instead of 337 — per-task PyRosetta startup is the only fixed cost.
+
+**What step 9 takes from step 8.** The specificity axes in the composite are
+`gap` and `n_bound`, both from `counter_screen_gap.csv`. Epitope conservation
+is not among them: it proxies cross-reactivity from sequence identity, and the
+counter-screen measures the same thing directly, so it adds nothing to the
+ranking. `09_select_candidates.py` still accepts `--conservation-csv` and
+ignores it, so older command lines keep working.
 
 ### 9. Candidate selection
 
@@ -853,13 +1016,13 @@ each macrocycle to the intein's +1 nucleophile, clusters, and selects N designs
 ranked best to worst.
 
 ```bash
-python ${PIPE}/09_select_candidates.py -n 64 \
-  --sequences        ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
-  --rosetta-csv      ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
-  --gap-csv          ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \
-  --hits-tsv         ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
-  --out-dir          ${OUT}/09_selection/Mcl1 \
-  --strata 4 --controls-pct 25
+python ${PIPE}/09_select_candidates.py -n 200 \
+  --sequences   ${OUT}/05_cyclicboltz_outputs/Mcl1/consensus_hits.csv \
+  --rosetta-csv ${OUT}/07_rosetta_outputs/Mcl1/rosetta_metrics.csv \
+  --gap-csv     ${OUT}/08_specificity/Mcl1/counter/counter_screen_gap.csv \
+  --hits-tsv    ${OUT}/05_cyclicboltz_outputs/Mcl1/hits.tsv \
+  --strata 4 --max-n-bound 1 --controls-pct 100 \
+  --out-dir     ${OUT}/09_selection/Mcl1
 ```
 
 > **This assumes 05b was run with its own `--afcyc-csv`.** If it wasn't, the
@@ -874,43 +1037,6 @@ over` line in the output before trusting a ranking** — it names every axis
 actually used, and is the one place a silently missing input shows up.
 Outputs `candidates.csv`, `candidates.fasta`, `controls.csv`, `controls.fasta`
 and `selection_params.json`.
-
-**Epitope conservation (08c) is not a ranking input.** It measured how
-conserved the target epitope is in each Foldseek hit — a *sequence* proxy for
-cross-reactivity. `--gap-csv` now carries the grafted Rosetta ddG against every
-one of those same homologues (`per_paralog`), which measures cross-reactivity
-directly, so the proxy adds nothing to the composite. `--conservation-csv` is
-still accepted and ignored, so older command lines keep working, and 08c is
-still worth running as an annotation. The specificity axes in the composite are
-`gap` and `n_bound`, both from `--gap-csv`.
-
-<a name="afcyc"></a>
-
-**`--afcyc-csv` is not needed at all when `--sequences` already carries the
-metrics.** The sequences file is scanned for metric columns itself, so a
-`consensus_hits.csv` built by 05b with its own `--afcyc-csv` supplies all five
-confidence metrics with no extra flag. The run prints which columns it picked
-up, and a closing line naming any metric no input supplied.
-
-An explicit `--*-csv` always wins over the sequences file, and says so when it
-shadows a column.
-
-For a consensus file built **before** 05b gained that flag, `ipae` and `rmsd`
-are simply missing from it; pass the step-4 file alongside:
-
-| file | supplies |
-|---|---|
-| `04b afcyc_filter_summary.csv` | `ipae`, `rmsd` |
-| `05 consensus_hits.csv` | `rmsd_binder`, `iptm`, `confidence_score` |
-
-All four metric flags are repeatable and also accept a comma-separated list.
-Re-running 05b with `--afcyc-csv` is cheaper than remembering any of this — it
-only re-merges the task CSVs, and then step 9 needs no afcyc flag.
-
-The two files are not interchangeable where names overlap: `consensus_hits.csv`
-holds step-5 **consensus** values (it has `ref_source` and `agree` columns),
-not AF-cyclic ones. When several files supply the same column the later
-`--afcyc-csv` wins, and the run says so.
 
 #### `candidates.csv` columns
 
@@ -982,14 +1108,36 @@ opened:  S K P D V V H R Y I G A    -> minus1 = A
 Nobody chose it — RFdiffusion did, by where it placed the Ser. It is a known
 splicing determinant and far from uniform:
 
-| −1 residue | G | Y | I | K | V | E | L | 10 others |
-|---|---|---|---|---|---|---|---|---|
-| share | 28.0% | 14.7% | 9.6% | 9.0% | 8.5% | 7.9% | 7.5% | ≤4.2% each |
+Measured on `05_cyclicboltz_outputs/Mcl1/consensus_hits.csv` (the Mcl1
+campaign, 5,606 designs): each sequence rotated so its Ser sits at +1, then
+the final residue of the rotated ring counted.
 
-Left alone, a quarter of any selection is glycine at −1 and a dead well cannot
-be told apart from a badly-splicing junction. `--balance minus1` is therefore
-**on by default**; it spreads the selection over the junction residue, which
-also yields junction-preference data from the same experiment.
+| −1 residue | G | Y | V | E | I | K | L | 10 others |
+|---|---|---|---|---|---|---|---|---|
+| share | 31.4% | 12.6% | 9.3% | 9.3% | 9.0% | 8.2% | 7.7% | ≤3.6% each |
+
+Deduplicating to the 4,431 distinct rings barely moves it (G 26.9%), and
+neither does `--max-n-bound`, so this is a property of what RFdiffusion and
+MPNN produce rather than of any filter. Recompute it for your own target
+before relying on the shares — the skew is general, the values are not:
+
+```bash
+python3 -c '
+import csv, sys
+from collections import Counter
+rows = [r["sequence"] for r in csv.DictReader(open(sys.argv[1])) if r.get("sequence")]
+rings = [s[s.find("S"):] + s[:s.find("S")] for s in rows if "S" in s]
+c = Counter(r[-1] for r in rings); n = len(rings)
+print(f"n={n}")
+for aa, k in c.most_common():
+    print(f"  {aa} {k:>5} {100*k/n:5.1f}%")
+' ${OUT}/05_cyclicboltz_outputs/${DNAME}/consensus_hits.csv
+```
+
+Left alone, roughly a third of any selection is glycine at −1 and a dead well
+cannot be told apart from a badly-splicing junction. `--balance minus1` is
+therefore **on by default**; it spreads the selection over the junction
+residue, which also yields junction-preference data from the same experiment.
 
 #### Why not just take the top N
 
@@ -1024,9 +1172,9 @@ trusted harder next round; a flat rate says it does not, before another
 campaign is built on it. The `stratum` column in `candidates.csv` is what the
 hit rate gets regressed against.
 
-**Choosing N.** Set it from `-n`, not from the size of the pool. What matters
-is designs per band, `n / strata`, because that is the sample size behind
-"did band 1 beat band 4?".
+**Choosing `--strata`.** Set it from `-n`, not from the size of the pool. What
+matters is designs per band, `n / strata`, because that is the sample size
+behind "did band 1 beat band 4?".
 
 | `-n` | `--strata` | per band |
 |---|---|---|
@@ -1100,7 +1248,7 @@ invites a control being reported as a hit.
 
 | type | what it is | controls for |
 |---|---|---|
-| `scramble` | the candidate's own composition reordered, nucleophile held at +1 | sequence ORDER — matched by construction |
+| `scramble` | the candidate's own composition reordered, with **both** junction residues held — Ser at +1 and the −1 residue — so only positions 2..n−1 move | sequence ORDER — matched by construction |
 | `negative` | a real design predicted not to bind, as close in sequence to the parent as the low-scoring pool allows | the design being a binder at all |
 
 **Candidates spread the junction residue; controls match it.** The two goals
@@ -1150,8 +1298,22 @@ estimable. On the synthetic set, `-n 20`:
 | `cluster`, `--strata 4` | −72.1 to −28.8 | 8.7 to 33.8 |
 | `dopt` | −72.1 to −23.1 | 5.5 to 39.6 |
 
-Needs numpy. Use it when the plate exists to learn a rule; use `cluster` when
-it exists to find binders.
+Needs numpy.
+
+**Which to use depends on what the plate is for.** `cluster` is the **default**
+— you get it unless you pass `--mode dopt`. It takes the top of each cluster,
+so the plate is concentrated where the scores are good, which is what you want
+when the goal is for something on it to bind. Pass `--mode dopt` when the goal
+is instead to learn *which properties* make a design work, so the next campaign
+can be filtered harder: it deliberately includes weak designs and spreads the
+selection across length, junction residue and the metric ranges, because a
+feature that barely varies on the plate cannot have its effect measured.
+
+The table shows the cost: `dopt` reaches down to ddG −23.1 where `cluster
+--strata 1` stops at −56.7. Those weak designs are the ones that make the
+comparison possible, and they are also the ones least likely to be hits. A
+first campaign against a new target usually wants `cluster`; `dopt` earns its
+place once you have hits and want to know what they have in common.
 
 #### Composite score
 
@@ -1240,14 +1402,20 @@ not validated evidence.
 It honors whatever letter the contig gives the fixed/target block, and
 assigns the unlabeled diffused block whatever letter is left over — so if
 your target's own chain happens to be `A` (very common), the macrocycle
-often comes out as chain `B` and the target keeps `A`. Every downstream
-piece of this pipeline (`fast_relax_cyclize.xml`, `interface_metrics.xml`,
-`03b_fastrelax_worker.py`, ProteinMPNN's `--pdb_path_chains`) assumes
-macrocycle=A, target=B. If that assumption is wrong for a given backbone,
-ProteinMPNN redesigns the *target* instead of the macrocycle, and
-`PeptideCyclizeMover` then fails with `res2.is_bonded(res1)` trying to
-close a peptide bond on a chain that was never diffused as cyclic — this
-is exactly what happened with the dnaJ campaign backbones.
+often comes out as chain `B` and the target keeps `A`.
+
+**Step 3 hard-codes chain A** in three places: ProteinMPNN's
+`--pdb_path_chains "A"`, `fast_relax_cyclize.xml`'s `<Chain chains="A"/>`,
+and `03b_fastrelax_worker.py`, which threads the
+designed sequence onto chain A. If the macrocycle is on B instead,
+ProteinMPNN redesigns the *target*, and `PeptideCyclizeMover` then fails
+with `res2.is_bonded(res1)` trying to close a peptide bond on a chain that
+was never diffused as cyclic.
+
+Later stages are more forgiving — `07_rosetta_metrics.py` and
+`08d_build_counter_complexes.py` detect the macrocycle as the shorter chain
+and accept `--macrocycle-chain` / `--target-chain` to override — but step 3
+runs first, so unnormalized backbones never reach them.
 
 `02b_normalize_chains.py` relabels the chain with fewer residues to `A` (the
 macrocycle is always far shorter than the target domains here — 8–18 vs.
@@ -1321,11 +1489,18 @@ non-container installs.
 - Designs that error out are written to a per-stage errors CSV and dropped
   from the hit list. They are neither hits nor non-hits — check the counts
   before treating a stage as complete.
-- ~12% of final designs share a sequence with another design (different
-  backbone or MPNN round converging on the same peptide). Use
-  `final_unique_sequences.csv` before ordering anything, and check the
-  `designs` column: the same backbone recurring across rounds is weak
-  evidence, whereas independent backbones converging is real signal.
+- **Duplicate designs are real and rotation hides them.** On the Mcl1
+  consensus list, 4,850 of 5,606 sequences are distinct as strings (13.5%
+  share one outright), but only **4,431 are distinct macrocycles** — 21% are
+  the same ring as another design, reachable from it by rotation. A `sort -u`
+  on the sequence column reports 4,850 and looks like it has deduplicated the
+  list while 419 pairs of identical molecules remain in it.
+  [3f](#3f-deduplicate-before-folding) collapses them properly, and belongs
+  before step 4 so the duplicates are never folded; step 9 collapses them
+  again on its own input. Check `dedup_report.csv`'s `representative` column
+  when a ring recurs: the same backbone converging across MPNN rounds is weak
+  evidence, whereas independent backbones arriving at the same macrocycle is
+  real signal.
 - Chain conventions differ slightly between the RFpeptides output (macrocycle
   = chain A) and the paper's Rosetta/AfCycDesign scripts (which sometimes
   put the macrocycle on chain B) — each script's chain labeling is matched to
@@ -1343,3 +1518,34 @@ non-container installs.
   residues throughout and nothing needs renumbering. Left empty,
   `01_build_rfpeptides_runs.py` derives the chain's full residue range and
   uses that as the fixed motif.
+
+
+## Metric sources for step 9 (`--afcyc-csv`)
+
+<a name="afcyc"></a>
+
+**`--afcyc-csv` is not needed at all when `--sequences` already carries the
+metrics.** The sequences file is scanned for metric columns itself, so a
+`consensus_hits.csv` built by 05b with its own `--afcyc-csv` supplies all five
+confidence metrics with no extra flag. The run prints which columns it picked
+up, and a closing line naming any metric no input supplied.
+
+An explicit `--*-csv` always wins over the sequences file, and says so when it
+shadows a column.
+
+For a consensus file built **before** 05b gained that flag, `ipae` and `rmsd`
+are simply missing from it; pass the step-4 file alongside:
+
+| file | supplies |
+|---|---|
+| `04b afcyc_filter_summary.csv` | `ipae`, `rmsd` |
+| `05 consensus_hits.csv` | `rmsd_binder`, `iptm`, `confidence_score` |
+
+All four metric flags are repeatable and also accept a comma-separated list.
+Re-running 05b with `--afcyc-csv` is cheaper than remembering any of this — it
+only re-merges the task CSVs, and then step 9 needs no afcyc flag.
+
+The two files are not interchangeable where names overlap: `consensus_hits.csv`
+holds step-5 **consensus** values (it has `ref_source` and `agree` columns),
+not AF-cyclic ones. When several files supply the same column the later
+`--afcyc-csv` wins, and the run says so.
