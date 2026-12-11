@@ -39,6 +39,7 @@ import json
 import glob
 import argparse
 import difflib
+import re
 from collections import defaultdict
 
 import numpy as np
@@ -71,7 +72,7 @@ def read_foldsheet(path):
             entities, k = [], 1
             while f"protein{k}_name" in row:
                 pname = (row.get(f"protein{k}_name") or "").strip()
-                seq = (row.get(f"protein{k}_seq") or "").strip().upper()
+                seq = re.sub(r"[^A-Z]", "", (row.get(f"protein{k}_seq") or "").upper())
                 if pname and seq:
                     nbr = (row.get(f"protein{k}_nbr") or "1").strip() or "1"
                     entities.append((pname, int(nbr), seq))
@@ -106,9 +107,31 @@ def lookup_entities(folder, jobs, all_entities):
 
 
 def name_chains(chain_seqs, entities, exact_only=False):
-    """Map chain id -> protein name by matching chain sequence to fold-sheet sequences."""
+    """Map chain id -> protein name. Returns (names, warnings).
+
+    1. Order: afast_generate_input_json assigns chain ids A, B, C... in fold-sheet order,
+       protein1 x nbr, then protein2 x nbr, ... When the number of chains equals the
+       sheet's total copy number, chains are named by that order (sequence used only
+       as a check, mismatches reported).
+    2. Otherwise: exact sequence match, then near-identical (>= 90%) match; anything
+       else keeps its chain id rather than getting a wrong protein name.
+    """
+    warnings = []
     if not entities:
-        return {cid: cid for cid in chain_seqs}
+        return {cid: cid for cid in chain_seqs}, warnings
+    cids = list(chain_seqs)
+    expected = [(pname, seq) for pname, nbr, seq in entities for _ in range(nbr)]
+    if not exact_only and len(expected) == len(cids):
+        names = {}
+        for cid, (pname, seq) in zip(cids, expected):
+            names[cid] = pname
+            if chain_seqs[cid] != seq:
+                warnings.append(f"chain {cid} named {pname} by order, but its sequence differs from the "
+                                f"sheet ({len(chain_seqs[cid])} aa in model vs {len(seq)} aa in sheet)")
+        return names, warnings
+    if not exact_only:
+        warnings.append(f"{len(cids)} chains in model but sheet row has {len(expected)} copies; "
+                        f"naming by sequence")
     exact = {}
     for pname, _, seq in entities:
         exact.setdefault(seq, pname)
@@ -116,12 +139,15 @@ def name_chains(chain_seqs, entities, exact_only=False):
     for cid, s in chain_seqs.items():
         if s in exact:
             names[cid] = exact[s]
-        elif exact_only:
-            names[cid] = cid
-        else:  # fallback: most similar sequence
-            best = max(entities, key=lambda e: difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio())
-            names[cid] = best[0]
-    return names
+            continue
+        if not exact_only:
+            score, best = max((difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio(), e[0])
+                              for e in entities)
+            if score >= 0.9:
+                names[cid] = best
+                continue
+        names[cid] = cid
+    return names, warnings
 
 
 # --------------------------------------------------------------------------
@@ -196,7 +222,7 @@ def analyze_model(files, entities, args, exact_only=False):
             "plddt": np.array([np.mean([a.get_bfactor() for a in r]) for r in residues]),
         })
 
-    names = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only)
+    names, name_warnings = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only)
     total = defaultdict(int)
     for c in chains:
         total[names[c["id"]]] += 1
@@ -273,6 +299,7 @@ def analyze_model(files, entities, args, exact_only=False):
             pairs.append(row)
 
     glob_scores = {k: summ.get(k) for k in ("iptm", "ptm", "ranking_score", "has_clash", "fraction_disordered")}
+    glob_scores["_name_warnings"] = name_warnings
     return chains, pairs, glob_scores
 
 
@@ -296,7 +323,8 @@ def call_edge(row, args):
     have_ips = not np.isnan(ips)
     if enough and have_ips and ips >= args.strong_ipsae and (np.isnan(ipt) or ipt >= args.min_pair_iptm):
         tier = "strong"
-    elif enough and ((have_ips and ips >= args.min_ipsae) or (not np.isnan(ipt) and ipt >= args.min_pair_iptm)):
+    elif enough and ((have_ips and ips >= args.min_ipsae) or
+                     (not have_ips and not np.isnan(ipt) and ipt >= args.min_pair_iptm)):
         tier = "moderate"
     else:
         tier = "none"
@@ -452,6 +480,8 @@ def main():
             continue
         if len(chains) < 2:
             continue
+        for w in g.pop("_name_warnings", []):
+            print(f"  WARNING {folder}: {w}")
         unnamed = [c["id"] for c in chains if c["label"] == c["id"]]
         if args.foldsheet and unnamed:
             print(f"  note: {folder}: chain(s) {','.join(unnamed)} not matched to any fold-sheet "
