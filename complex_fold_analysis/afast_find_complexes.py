@@ -172,6 +172,26 @@ def name_chains(chain_seqs, entities, exact_only=False, global_entities=None):
 # --------------------------------------------------------------------------
 # Files
 # --------------------------------------------------------------------------
+def why_no_model(d):
+    """Explain why a folder yielded no analysable model."""
+    top_cif = glob.glob(os.path.join(d, "*.cif"))
+    deep_cif = glob.glob(os.path.join(d, "*", "*.cif"))
+    summ = glob.glob(os.path.join(d, "*summary_confidences.json"))
+    if not top_cif and not deep_cif:
+        if glob.glob(os.path.join(d, "*_data.json")):
+            return ("only MSA output (*_data.json), no structure -- folding never ran or did not "
+                    "finish for this fold")
+        return "no .cif anywhere in this folder"
+    if not top_cif and deep_cif:
+        return (f"no .cif at the top level, but {len(deep_cif)} in subfolders -- the ranked model "
+                f"was never written (run interrupted?)")
+    if not summ:
+        return "has a .cif but no *summary_confidences.json"
+    if len(top_cif) > 1 or len(summ) > 1:
+        return f"ambiguous: {len(top_cif)} .cif and {len(summ)} summary files at the top level"
+    return "no *model.cif matching the expected AlphaFold 3 naming"
+
+
 def find_model_files(d):
     """Find model.cif, summary_confidences.json and confidences.json in a folder."""
     cif = glob.glob(os.path.join(d, "*model.cif"))
@@ -484,21 +504,24 @@ def main():
             print(f"WARNING: multimer_name '{d}' appears more than once in the fold sheet; "
                   f"only one output folder can exist for it.")
 
-    all_pairs, all_cplx = [], []
+    all_pairs, all_cplx, skipped = [], [], []
     folders = sorted(f for f in os.listdir(args.input_dir) if os.path.isdir(os.path.join(args.input_dir, f)))
     print(f"Scanning {len(folders)} folders in {args.input_dir}")
     for n, folder in enumerate(folders, 1):
         path = os.path.join(args.input_dir, folder)
         files = find_model_files(path)
         if not files:
+            skipped.append((folder, why_no_model(path)))
             continue
         entities, exact_only = lookup_entities(folder, jobs, all_entities)
         try:
             chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities)
         except Exception as e:  # keep going on a bad folder
             print(f"  ERROR {folder}: {e}")
+            skipped.append((folder, f"error: {e}"))
             continue
         if len(chains) < 2:
+            skipped.append((folder, "only 1 chain in the model; nothing to pair"))
             continue
         for w in g.pop("_name_warnings", []):
             print(f"  WARNING {folder}: {w}")
@@ -583,6 +606,10 @@ def main():
     write_tsv(f"{args.out_prefix}_pairs.tsv", all_pairs, PAIR_COLS)
     write_tsv(f"{args.out_prefix}_complexes.tsv", all_cplx, CPLX_COLS)
     write_tsv(f"{args.out_prefix}_pair_consensus.tsv", cons_rows, CONS_COLS)
+    if skipped:
+        print(f"\nSKIPPED {len(skipped)} folder(s) -- no result row was written for these:")
+        for folder, why in skipped:
+            print(f"  {folder}: {why}")
     n_full = sum(r["all_assembled"] for r in all_cplx)
     print(f"\nDone. {len(all_cplx)} multimer folds analysed; {n_full} fully assembled.")
     print(f"  {args.out_prefix}_complexes.tsv / _pairs.tsv / _pair_consensus.tsv")
