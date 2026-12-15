@@ -30,6 +30,7 @@ COLUMNS = [
     "Min_CA_Distance",
     "Bait_Len",
     "Target_Len",
+    "Bait_Interface_pLDDT_Gain",  # bait interface pLDDT minus bait mean pLDDT
 ]
 
 
@@ -125,6 +126,7 @@ def process_single_pdb(pdb_path, distance_threshold, min_density_pct, min_interf
             round(float(np.min(distances)), 2),
             bait_length,
             target_length,
+            round(ip_bait - float(np.mean(plddt_A)), 2),
         )
 
     except Exception as e:
@@ -150,9 +152,15 @@ def main():
     parser.add_argument("--min_interface_plddt", type=float, default=0.0,
                         help="Minimum interface pLDDT to keep a hit (default: 0, keep all). "
                              "Try 70 for a confident-interface shortlist.")
-    parser.add_argument("-s", "--sort", choices=["interface_plddt", "density", "pairs"],
-                        default="interface_plddt",
-                        help="Column to rank hits by (default: interface_plddt)")
+    parser.add_argument("-s", "--sort",
+                        choices=["bait_gain", "interface_plddt", "density", "pairs"],
+                        default="bait_gain",
+                        help="Column to rank hits by (default: bait_gain). bait_gain is how much "
+                             "more confident the bait's own interface residues are than the bait "
+                             "average: a disordered bait that genuinely docks a segment gains "
+                             "confidence there, while a non-specific drape does not. Raw "
+                             "interface_plddt mostly tracks how well-folded the PARTNER is, so it "
+                             "ranks big well-folded proteins first regardless of the interface.")
     parser.add_argument("-w", "--workers", type=int, default=None,
                         help="Number of parallel CPU processes. (Default: Auto-detects all cores)")
 
@@ -198,7 +206,7 @@ def main():
                 else:
                     hits.append(result)
 
-    sort_col = {"interface_plddt": 5, "density": 1, "pairs": 10}[args.sort]
+    sort_col = {"bait_gain": 14, "interface_plddt": 5, "density": 1, "pairs": 10}[args.sort]
     # tie-break on the other two so equal scores come out in a stable, sensible order
     hits.sort(key=lambda x: (x[sort_col], x[5], x[1]), reverse=True)
 
@@ -214,7 +222,7 @@ def main():
     print(f"Total Processed: {total_files:,} | Hits: {len(hits):,} | Errors: {len(errors):,}")
     if hits:
         top = hits[0]
-        print(f"Best interface pLDDT: {top[5]} ({top[0]})")
+        print(f"Top hit: {top[0]}  bait gain {top[14]:+}  interface pLDDT {top[5]}")
     print(f"Results saved to: {args.output}")
 
 
