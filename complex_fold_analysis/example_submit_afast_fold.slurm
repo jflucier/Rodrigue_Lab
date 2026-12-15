@@ -35,7 +35,8 @@ mkdir -p "$HOST_CACHE_DIR"
 mkdir -p "$TEMP_DIR"
 
 COMPLETED_DIR="$HOST_OUTPUT_DIR/completed"
-mkdir -p "$COMPLETED_DIR"
+BAK_DIR="$HOST_OUTPUT_DIR/bak"
+mkdir -p "$COMPLETED_DIR" "$BAK_DIR"
 
 echo "Scanning subfolders to isolate completed folds..."
 
@@ -49,8 +50,11 @@ for folder_path in "$HOST_OUTPUT_DIR"/*/; do
         continue
     fi
 
-    # Check if a .cif structural file exists anywhere inside this subdirectory
-    if ls "$folder_path"*.cif >/dev/null 2>&1; then
+    # A fold counts as finished only when BOTH final AlphaFold 3 outputs are present.
+    # Testing for any *.cif also matched partial output, so a run killed mid-write was
+    # filed as completed and never folded again.
+    if ls "$folder_path"*_model.cif >/dev/null 2>&1 \
+       && ls "$folder_path"*_summary_confidences.json >/dev/null 2>&1; then
       if [ -d "$COMPLETED_DIR/$folder_name" ]; then
         echo "Warning: $folder_name already exists in completed/ folder. Skipping to prevent overwrite."
         continue
@@ -104,11 +108,14 @@ for folder_path in "$HOST_OUTPUT_DIR"/*/; do
         continue
     fi
 
-    # Check if a .cif structural file exists anywhere inside this subdirectory
-    if ls "$folder_path"*.cif >/dev/null 2>&1; then
+    # A fold counts as finished only when BOTH final AlphaFold 3 outputs are present.
+    # Testing for any *.cif also matched partial output, so a run killed mid-write was
+    # filed as completed and never folded again.
+    if ls "$folder_path"*_model.cif >/dev/null 2>&1 \
+       && ls "$folder_path"*_summary_confidences.json >/dev/null 2>&1; then
       if [ -d "$COMPLETED_DIR/$folder_name" ]; then
         echo "Warning: $folder_name already exists in completed/ folder. Skipping to prevent overwrite."
-        mv $folder_path  outputs/bak/
+        mv "$folder_path" "$BAK_DIR/"
         continue
       fi
       mv "$folder_path" "$COMPLETED_DIR/"
