@@ -61,21 +61,62 @@ THREE2ONE = {
 # --------------------------------------------------------------------------
 # Fold sheet
 # --------------------------------------------------------------------------
+def normalize_header(header):
+    """Name the columns of a fold sheet, including unlabelled trailing ones.
+
+    Some sheets stop the header at protein2 while individual rows carry a third
+    protein in four extra, unnamed columns (name, nbr, PDB, seq). csv.DictReader
+    drops those silently, so blank header cells are given the next protein's
+    column names here instead.
+    """
+    header = [(h or "").strip().strip('"') for h in header]
+    k = 1
+    while f"protein{k}_name" in header:
+        k += 1
+    suffixes, si = ["_name", "_nbr", "_PDB", "_seq"], 0
+    out = []
+    for h in header:
+        if h:
+            out.append(h)
+            continue
+        out.append(f"protein{k}{suffixes[si]}")
+        si += 1
+        if si == 4:
+            si, k = 0, k + 1
+    return out
+
+
 def read_foldsheet(path):
     """Return {job_name_lower: [(protein_name, copies, seq), ...]} and duplicate names."""
     jobs, dupes = {}, []
-    with open(path) as f:
-        for row in csv.DictReader(f, delimiter="\t"):
+    with open(path, newline="") as f:
+        reader = csv.reader(f, delimiter="\t")
+        try:
+            fields = normalize_header(next(reader))
+        except StopIteration:
+            return jobs, dupes
+        for raw in reader:
+            if not any(c.strip() for c in raw):
+                continue
+            # a row longer than the header keeps its extra protein groups too
+            cols = list(fields)
+            if len(raw) > len(cols):
+                cols = normalize_header(cols + [""] * (len(raw) - len(cols)))
+            row = dict(zip(cols, raw))
             name = (row.get("multimer_name") or "").strip()
             if not name:
                 continue
             entities, k = [], 1
-            while f"protein{k}_name" in row:
+            while f"protein{k}_name" in cols:
                 pname = (row.get(f"protein{k}_name") or "").strip()
                 seq = re.sub(r"[^A-Z]", "", (row.get(f"protein{k}_seq") or "").upper())
                 if pname and seq:
                     nbr = (row.get(f"protein{k}_nbr") or "1").strip() or "1"
-                    entities.append((pname, int(nbr), seq))
+                    try:
+                        copies = int(nbr)
+                    except ValueError:
+                        copies = 1
+                    entities.append((pname, copies, seq))
                 k += 1
             # afast_generate_input_json names outputs "<multimer_name>__<last protein>",
             # with commas replaced by "_"
@@ -102,7 +143,25 @@ def lookup_entities(folder, jobs, all_entities):
     return all_entities, True
 
 
-def name_chains(chain_seqs, entities, exact_only=False, global_entities=None):
+def names_from_folder(folder, n_chains):
+    """Derive protein names from an afast output folder name.
+
+    afast_generate_input_json names folders "<multimer_name>__<last protein>", and
+    multimer_name normally ends with that same last protein, e.g.
+    "A0A178WL72_O04379-2_bait__bait" -> ["A0A178WL72_O04379-2", "bait"].
+    Only unambiguous for a 2-chain fold; returns None otherwise.
+    """
+    if "__" not in folder:
+        return None
+    stem, last = folder.rsplit("__", 1)
+    if n_chains == 2 and last and stem.endswith("_" + last):
+        first = stem[: -(len(last) + 1)]
+        if first:
+            return [first, last]
+    return None
+
+
+def name_chains(chain_seqs, entities, exact_only=False, global_entities=None, folder=""):
     """Map chain id -> protein name. Returns (names, warnings).
 
     1. Order: afast_generate_input_json assigns chain ids A, B, C... in fold-sheet order,
@@ -143,29 +202,39 @@ def name_chains(chain_seqs, entities, exact_only=False, global_entities=None):
                 names[cid] = best
                 continue
         names[cid] = cid
-    # Chains still unnamed: look them up among every sequence in the sheet
-    if global_entities:
+    # Chains still unnamed. Only an EXACT sequence match elsewhere in the sheet may
+    # supply a name -- a near-identical sequence is a different protein (a paralogue,
+    # isoform or ortholog) and must keep its own identity, or separate proteins get
+    # merged into one row of the consensus table. Otherwise fall back to the folder
+    # name, which carries the accession the fold was submitted under.
+    unnamed = [cid for cid in chain_seqs if names[cid] == cid]
+    if unnamed:
         gexact = {}
-        for pname, _, seq in global_entities:
+        for pname, _, seq in (global_entities or []):
             gexact.setdefault(seq, pname)
-        for cid, s in chain_seqs.items():
-            if names[cid] != cid:
+        from_folder = names_from_folder(folder, len(chain_seqs))
+        cids_ordered = list(chain_seqs)
+        for cid in unnamed:
+            s_seq = chain_seqs[cid]
+            if s_seq in gexact:
+                names[cid] = gexact[s_seq]
+                warnings.append(f"chain {cid} ({len(s_seq)} aa) not in this fold's sheet row; "
+                                f"named {gexact[s_seq]} by exact match elsewhere in the sheet")
                 continue
-            if s in gexact:
-                names[cid] = gexact[s]
-                warnings.append(f"chain {cid} ({len(s)} aa) not in this fold's sheet row; "
-                                f"named {gexact[s]} by exact match elsewhere in the sheet")
-                continue
-            same_len = [e for e in global_entities if abs(len(e[2]) - len(s)) <= 0.1 * len(s)]
+            if from_folder:
+                names[cid] = from_folder[cids_ordered.index(cid)]
+            else:
+                names[cid] = f"{folder}:{cid}" if folder else cid
+            near = ""
+            same_len = [e for e in (global_entities or [])
+                        if abs(len(e[2]) - len(s_seq)) <= 0.1 * len(s_seq)]
             if same_len:
-                score, best = max((difflib.SequenceMatcher(None, s, e[2], autojunk=False).ratio(), e[0])
-                                  for e in same_len)
+                score, best = max((difflib.SequenceMatcher(None, s_seq, e[2], autojunk=False).ratio(),
+                                   e[0]) for e in same_len)
                 if score >= 0.9:
-                    names[cid] = best
-                    warnings.append(f"chain {cid} ({len(s)} aa) not in this fold's sheet row; named "
-                                    f"{best} by {score:.0%} similarity to a sheet sequence")
-                    continue
-            warnings.append(f"chain {cid} ({len(s)} aa, starts {s[:15]}...) matches no sheet sequence")
+                    near = f"; {score:.0%} identical to {best} but NOT the same sequence"
+            warnings.append(f"chain {cid} ({len(s_seq)} aa) matches no sheet sequence; "
+                            f"named {names[cid]} from the folder name{near}")
     return names, warnings
 
 
@@ -239,7 +308,8 @@ def cross_contacts(xyz_a, xyz_b, cutoff):
     return np.concatenate(out) if out else np.empty((0, 2), dtype=int)
 
 
-def analyze_model(files, entities, args, exact_only=False, global_entities=None):
+def analyze_model(files, entities, args, exact_only=False, global_entities=None, folder="",
+                  canon=None):
     """Score every chain pair of one model."""
     structure = MMCIFParser(QUIET=True).get_structure("m", files["cif"])
     model = structure[0]
@@ -262,7 +332,9 @@ def analyze_model(files, entities, args, exact_only=False, global_entities=None)
         })
 
     names, name_warnings = name_chains({c["id"]: c["seq"] for c in chains}, entities, exact_only,
-                                       global_entities)
+                                       global_entities, folder)
+    if canon:
+        names = {cid: canon.get(chains[i]["seq"], n) for i, (cid, n) in enumerate(names.items())}
     total = defaultdict(int)
     for c in chains:
         total[names[c["id"]]] += 1
@@ -479,7 +551,10 @@ def write_tsv(path, rows, cols):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-i", "--input_dir", required=True, help="AF3 outputs folder (e.g. outputs/completed)")
-    ap.add_argument("-s", "--foldsheet", help="Fold sheet TSV (names chains by protein; optional)")
+    ap.add_argument("-s", "--foldsheet", nargs="+", metavar="TSV",
+                    help="Fold sheet TSV(s) used to submit these folds. Give every sheet the output "
+                         "folders came from, e.g. -s all_folds.tsv bait_folds.tsv; chains are named "
+                         "from them.")
     ap.add_argument("-o", "--out_prefix", default="complexes")
     ap.add_argument("-d", "--dist_cutoff", type=float, default=5.0, help="Heavy-atom contact cutoff, Å (5.0)")
     ap.add_argument("--pae_cutoff", type=float, default=10.0, help="PAE cutoff for ipSAE, Å (10)")
@@ -487,13 +562,22 @@ def main():
     ap.add_argument("--strong_ipsae", type=float, default=0.5, help="ipSAE for a strong interface (0.5)")
     ap.add_argument("--min_pair_iptm", type=float, default=0.5, help="chain-pair ipTM threshold (0.5)")
     ap.add_argument("--min_res_contacts", type=int, default=5, help="min residue-residue contacts (5)")
+    ap.add_argument("--merge_identical", action="store_true",
+                    help="Treat sheet entries that share an identical sequence as one protein "
+                         "(first name wins), so they are not split across the consensus table.")
     ap.add_argument("--all_samples", action="store_true",
                     help="Also score every seed-*_sample-* model and report agreement")
     args = ap.parse_args()
 
     jobs, dupes, all_entities = ({}, [], [])
     if args.foldsheet:
-        jobs, dupes = read_foldsheet(args.foldsheet)
+        for sheet in args.foldsheet:
+            sheet_jobs, sheet_dupes = read_foldsheet(sheet)
+            dupes.extend(sheet_dupes)
+            for k, v in sheet_jobs.items():
+                if k in jobs and jobs[k] != v:
+                    dupes.append(f"{k} (differs between sheets)")
+                jobs[k] = v
         seen_seq = set()
         for ents in jobs.values():
             for pname, _, seq in ents:
@@ -503,7 +587,23 @@ def main():
         for d in dupes:
             print(f"WARNING: multimer_name '{d}' appears more than once in the fold sheet; "
                   f"only one output folder can exist for it.")
+        by_seq = {}
+        for ents in jobs.values():
+            for pname, _, seq in ents:
+                by_seq.setdefault(seq, [])
+                if pname not in by_seq[seq]:
+                    by_seq[seq].append(pname)
+        shared = {seq: names for seq, names in by_seq.items() if len(names) > 1}
+        for seq, names in shared.items():
+            print(f"NOTE: one {len(seq)} aa sequence is in the sheet under {len(names)} names: "
+                  f"{', '.join(names)}"
+                  + ("" if args.merge_identical else "; they stay separate in the consensus table "
+                     "(use --merge_identical to pool them)"))
+        if args.merge_identical:
+            canon = {seq: names[0] for seq, names in shared.items()}
 
+    if not args.merge_identical or args.foldsheet is None:
+        canon = {}
     all_pairs, all_cplx, skipped = [], [], []
     folders = sorted(f for f in os.listdir(args.input_dir) if os.path.isdir(os.path.join(args.input_dir, f)))
     print(f"Scanning {len(folders)} folders in {args.input_dir}")
@@ -515,7 +615,8 @@ def main():
             continue
         entities, exact_only = lookup_entities(folder, jobs, all_entities)
         try:
-            chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities)
+            chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities, folder,
+                                             canon)
         except Exception as e:  # keep going on a bad folder
             print(f"  ERROR {folder}: {e}")
             skipped.append((folder, f"error: {e}"))
@@ -525,10 +626,6 @@ def main():
             continue
         for w in g.pop("_name_warnings", []):
             print(f"  WARNING {folder}: {w}")
-        unnamed = [c["id"] for c in chains if c["label"] == c["id"]]
-        if args.foldsheet and unnamed:
-            print(f"  note: {folder}: chain(s) {','.join(unnamed)} not matched to any fold-sheet "
-                  f"sequence; labelled by chain id")
         asm = describe_assembly(chains, pairs)
 
         # Agreement across seed/sample models
@@ -540,7 +637,7 @@ def main():
                 if not sf:
                     continue
                 try:
-                    sch, sp, _ = analyze_model(sf, entities, args, exact_only, all_entities)
+                    sch, sp, _ = analyze_model(sf, entities, args, exact_only, all_entities, folder, canon)
                 except Exception as e:
                     print(f"  ERROR {sd}: {e}")
                     continue
