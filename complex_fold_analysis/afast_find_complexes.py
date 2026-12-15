@@ -41,6 +41,7 @@ import argparse
 import difflib
 import re
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 from Bio.PDB import MMCIFParser
@@ -548,6 +549,77 @@ def write_tsv(path, rows, cols):
             w.writerow([fmt(r.get(c, "")) for c in cols])
 
 
+
+# --- parallel helper -------------------------------------------------------
+_W = {}
+
+
+def _init_worker(args, jobs, all_entities, canon):
+    _W["args"] = args
+    _W["jobs"] = jobs
+    _W["all_entities"] = all_entities
+    _W["canon"] = canon
+
+
+def process_folder(folder):
+    """Score one fold folder. Returns a dict; never raises."""
+    args, jobs = _W["args"], _W["jobs"]
+    all_entities, canon = _W["all_entities"], _W["canon"]
+    path = os.path.join(args.input_dir, folder)
+    out = {"folder": folder, "skip": None, "warnings": [], "pairs": [], "cplx": None}
+    files = find_model_files(path)
+    if not files:
+        out["skip"] = why_no_model(path)
+        return out
+    entities, exact_only = lookup_entities(folder, jobs, all_entities)
+    try:
+        chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities,
+                                         folder, canon)
+    except Exception as e:
+        out["skip"] = f"error: {e}"
+        return out
+    if len(chains) < 2:
+        out["skip"] = "only 1 chain in the model; nothing to pair"
+        return out
+    out["warnings"] = g.pop("_name_warnings", [])
+    asm = describe_assembly(chains, pairs)
+
+    n_samp, asm_hits = 0, 0
+    support = defaultdict(int)
+    if args.all_samples:
+        for sd in sorted(glob.glob(os.path.join(path, "seed-*_sample-*"))):
+            sf = find_model_files(sd)
+            if not sf:
+                continue
+            try:
+                sch, sp, _ = analyze_model(sf, entities, args, exact_only, all_entities,
+                                           folder, canon)
+            except Exception as e:
+                out["warnings"].append(f"ERROR {sd}: {e}")
+                continue
+            n_samp += 1
+            for q in sp:
+                if q["interface"]:
+                    support[(q["chain_A"], q["chain_B"])] += 1
+            if describe_assembly(sch, sp)["complexes"] == asm["complexes"]:
+                asm_hits += 1
+
+    for q in pairs:
+        q["job"] = folder
+        if n_samp:
+            q["sample_support"] = f"{support[(q['chain_A'], q['chain_B'])]}/{n_samp}"
+    out["pairs"] = pairs
+    out["cplx"] = {
+        "job": folder, "n_chains": len(chains),
+        "chains": ", ".join(f"{c['id']}:{c['label']}" for c in chains),
+        **asm,
+        "assembly_sample_support": f"{asm_hits}/{n_samp}" if n_samp else "",
+        "n_samples": n_samp or "",
+        **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in g.items()},
+    }
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-i", "--input_dir", required=True, help="AF3 outputs folder (e.g. outputs/completed)")
@@ -565,6 +637,8 @@ def main():
     ap.add_argument("--merge_identical", action="store_true",
                     help="Treat sheet entries that share an identical sequence as one protein "
                          "(first name wins), so they are not split across the consensus table.")
+    ap.add_argument("-w", "--workers", type=int, default=1,
+                    help="Parallel worker processes over fold folders (1)")
     ap.add_argument("--all_samples", action="store_true",
                     help="Also score every seed-*_sample-* model and report agreement")
     args = ap.parse_args()
@@ -606,64 +680,31 @@ def main():
         canon = {}
     all_pairs, all_cplx, skipped = [], [], []
     folders = sorted(f for f in os.listdir(args.input_dir) if os.path.isdir(os.path.join(args.input_dir, f)))
-    print(f"Scanning {len(folders)} folders in {args.input_dir}")
-    for n, folder in enumerate(folders, 1):
-        path = os.path.join(args.input_dir, folder)
-        files = find_model_files(path)
-        if not files:
-            skipped.append((folder, why_no_model(path)))
-            continue
-        entities, exact_only = lookup_entities(folder, jobs, all_entities)
-        try:
-            chains, pairs, g = analyze_model(files, entities, args, exact_only, all_entities, folder,
-                                             canon)
-        except Exception as e:  # keep going on a bad folder
-            print(f"  ERROR {folder}: {e}")
-            skipped.append((folder, f"error: {e}"))
-            continue
-        if len(chains) < 2:
-            skipped.append((folder, "only 1 chain in the model; nothing to pair"))
-            continue
-        for w in g.pop("_name_warnings", []):
-            print(f"  WARNING {folder}: {w}")
-        asm = describe_assembly(chains, pairs)
+    nw = max(1, args.workers)
+    print(f"Scanning {len(folders)} folders in {args.input_dir}"
+          + (f" with {nw} workers" if nw > 1 else ""))
 
-        # Agreement across seed/sample models
-        n_samp, asm_hits = 0, 0
-        support = defaultdict(int)
-        if args.all_samples:
-            for sd in sorted(glob.glob(os.path.join(path, "seed-*_sample-*"))):
-                sf = find_model_files(sd)
-                if not sf:
-                    continue
-                try:
-                    sch, sp, _ = analyze_model(sf, entities, args, exact_only, all_entities, folder, canon)
-                except Exception as e:
-                    print(f"  ERROR {sd}: {e}")
-                    continue
-                n_samp += 1
-                for p in sp:
-                    if p["interface"]:
-                        support[(p["chain_A"], p["chain_B"])] += 1
-                if describe_assembly(sch, sp)["complexes"] == asm["complexes"]:
-                    asm_hits += 1
-
-        for p in pairs:
-            p["job"] = folder
-            if n_samp:
-                p["sample_support"] = f"{support[(p['chain_A'], p['chain_B'])]}/{n_samp}"
-            all_pairs.append(p)
-
-        all_cplx.append({
-            "job": folder, "n_chains": len(chains),
-            "chains": ", ".join(f"{c['id']}:{c['label']}" for c in chains),
-            **asm,
-            "assembly_sample_support": f"{asm_hits}/{n_samp}" if n_samp else "",
-            "n_samples": n_samp or "",
-            **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in g.items()},
-        })
+    def collect(n, out):
+        folder = out["folder"]
+        if out["skip"]:
+            skipped.append((folder, out["skip"]))
+        else:
+            for w in out["warnings"]:
+                print(f"  WARNING {folder}: {w}")
+            all_pairs.extend(out["pairs"])
+            all_cplx.append(out["cplx"])
         if n % 50 == 0:
-            print(f"  {n}/{len(folders)}")
+            print(f"  {n}/{len(folders)}", flush=True)
+
+    if nw > 1:
+        with ProcessPoolExecutor(max_workers=nw, initializer=_init_worker,
+                                 initargs=(args, jobs, all_entities, canon)) as ex:
+            for n, out in enumerate(ex.map(process_folder, folders, chunksize=1), 1):
+                collect(n, out)
+    else:
+        _init_worker(args, jobs, all_entities, canon)
+        for n, folder in enumerate(folders, 1):
+            collect(n, process_folder(folder))
 
     # Rank folds: fully assembled first, then bigger complexes, then by weakest link
     all_cplx.sort(key=lambda r: (not r["all_assembled"], -r["largest_complex_size"],
