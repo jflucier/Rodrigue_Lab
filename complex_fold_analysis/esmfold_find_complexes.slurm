@@ -46,7 +46,7 @@ mkdir -p logs
 module load scipy-stack                 # Pre-loaded scientific stack (highly optimized numpy/scipy)
 
 # 3. Activate your existing virtual environment
-ROD_CODE=/jbod2/def-moffettp/programs/Rodrigue_Lab
+ROD_CODE=/net/nfs-bio/jbod2/def-moffettp/programs/Rodrigue_Lab
 source ${ROD_CODE}/.venv/bin/activate
 
 # 5. Execute the parallelized screening script
