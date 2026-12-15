@@ -5,7 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=48
-#SBATCH --mem=250G
+#SBATCH --mem=750G
 #SBATCH --output=logs/complexes_%j.out
 
 # --- Default Parameters ---
