@@ -46,12 +46,12 @@ mkdir -p logs
 module load scipy-stack                 # Pre-loaded scientific stack (highly optimized numpy/scipy)
 
 # 3. Activate your existing virtual environment
-ESM_PATH=/home/jflucier/links/scratch/programs/esm
-source ${ESM_PATH}/venv/bin/activate
+ROD_CODE=/jbod2/def-moffettp/programs/Rodrigue_Lab
+source ${ROD_CODE}/.venv/bin/activate
 
 # 5. Execute the parallelized screening script
 # We pass $SLURM_CPUS_PER_TASK directly to tell the script how many parallel workers to open
-python /home/jflucier/links/scratch/programs/moffett_lab/python/find_complexes.py \
+python ${ROD_CODE}/complex_fold_analysis/esmfold_find_complexes.py \
     --input_dir $INPUT_DIR \
     --output $OUTPUT_FILE \
     --workers $SLURM_CPUS_PER_TASK
