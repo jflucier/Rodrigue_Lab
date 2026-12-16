@@ -339,10 +339,61 @@ def build_array_string(tasks: list) -> str:
     return ",".join(ranges)
 
 
+def load_target_rows(path):
+    """Target parameters from 00's config JSON, or from a legacy targets_processed.tsv.
+
+    Returns a list of dicts with the keys this script has always used, so the rest
+    of the build logic is unchanged. The config is the supported path: step 00 has
+    already resolved the chain, validated --target-pos and checked the contig for
+    holes, and it records what it did. The TSV branch is kept so a run that is
+    already in flight does not break mid-campaign."""
+    p = Path(path)
+    if not p.is_file():
+        sys.exit(f"input not found: {p}")
+    if p.suffix.lower() == ".json":
+        try:
+            cfg = json.loads(p.read_text())
+        except json.JSONDecodeError as e:
+            sys.exit(f"{p} is not valid JSON: {e}")
+        schema = cfg.get("schema")
+        if schema != 1:
+            print(f"[WARN] {p.name}: schema {schema!r}, expected 1; "
+                  f"continuing, but regenerate it with 00_preprocess_pdb.py if this fails")
+        for k in ("design_name", "pdb_path"):
+            if not cfg.get(k):
+                sys.exit(f"{p.name} is missing {k!r}")
+        reach = cfg.get("reachability") or {}
+        if reach.get("verdict") == "REJECT":
+            print(f"[WARN] {cfg['design_name']}: step 00 judged this hotspot set "
+                  f"unreachable\n       ({reach.get('detail')}). "
+                  f"Diffusion will most likely ignore the\n       unreachable hotspots and "
+                  f"bind elsewhere. See 00b_check_hotspot_reachability.py.")
+        return [{
+            "design_name": cfg["design_name"],
+            "pdb_path": cfg["pdb_path"],
+            "hotspots": cfg.get("hotspots", ""),
+            "target_chain": cfg.get("target_chain", ""),
+            "length": cfg.get("length", ""),
+            "target_pos": cfg.get("target_pos", ""),
+        }]
+    with open(p, newline="") as fh:
+        reader = csv.DictReader(fh, delimiter="\t")
+        missing = {"design_name", "pdb_path"} - set(reader.fieldnames or [])
+        if missing:
+            sys.exit(f"TSV missing required columns: {missing}")
+        rows = [r for r in reader if (r.get("design_name") or "").strip()]
+    print(f"[*] {p.name}: legacy TSV input, {len(rows)} target(s). "
+          f"Prefer the config written by 00_preprocess_pdb.py.")
+    return rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("targets_tsv")
+    ap.add_argument("config",
+                    help="Config JSON written by 00_preprocess_pdb.py "
+                         "(00_pdb_processed/<design_name>.config.json). "
+                         "A legacy targets_processed.tsv is still accepted.")
     ap.add_argument("--out-dir", default="rfpeptides_runs",
                     help="Directory to write per-target run scripts + outputs into")
     ap.add_argument("--account", default="def-rodrigu1",
@@ -392,90 +443,84 @@ def main():
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with open(args.targets_tsv, newline="") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
-        required = {"design_name", "pdb_path"}
-        missing = required - set(reader.fieldnames or [])
-        if missing:
-            sys.exit(f"TSV missing required columns: {missing}")
+    rows = load_target_rows(args.config)
+    written = []
+    for row in rows:
+        name = row["design_name"].strip()
+        if not name:
+            continue
+        pdb_path = Path(row["pdb_path"].strip()).resolve()
+        hotspots_str = (row.get("hotspots") or "").strip()
+        target_chain = (row.get("target_chain") or "").strip()
+        length = (row.get("length") or "").strip() or args.default_length
 
-        written = []
-        for row in reader:
-            name = row["design_name"].strip()
-            if not name:
-                continue
-            pdb_path = Path(row["pdb_path"].strip()).resolve()
-            hotspots_str = (row.get("hotspots") or "").strip()
-            target_chain = (row.get("target_chain") or "").strip()
-            length = (row.get("length") or "").strip() or args.default_length
+        try:
+            structure = load_structure(str(pdb_path))
+            hotspot_tokens = parse_hotspots(hotspots_str)
+            chain = resolve_chain(structure, hotspot_tokens, target_chain)
+            lo, hi = chain_residue_range(structure, chain)
+            full_lo, full_hi = lo, hi
+            target_pos = (row.get("target_pos") or "").strip()
+            if target_pos:
+                lo, hi = resolve_target_pos(target_pos, chain, full_lo, full_hi,
+                                            hotspot_tokens)
+            gap_msg = describe_gaps(structure, chain, lo, hi)
+            if gap_msg:
+                raise ValueError(gap_msg)
+        except Exception as e:
+            sys.exit(f"[{name}] failed to process: {e}")
 
-            try:
-                structure = load_structure(str(pdb_path))
-                hotspot_tokens = parse_hotspots(hotspots_str)
-                chain = resolve_chain(structure, hotspot_tokens, target_chain)
-                lo, hi = chain_residue_range(structure, chain)
-                full_lo, full_hi = lo, hi
-                target_pos = (row.get("target_pos") or "").strip()
-                if target_pos:
-                    lo, hi = resolve_target_pos(target_pos, chain, full_lo, full_hi,
-                                                hotspot_tokens)
-                gap_msg = describe_gaps(structure, chain, lo, hi)
-                if gap_msg:
-                    raise ValueError(gap_msg)
-            except Exception as e:
-                sys.exit(f"[{name}] failed to process: {e}")
+        hotspot_list = ",".join(hotspot_tokens)
+        if hotspot_tokens:
+            hotspot_line = f"        'ppi.hotspot_res=[{hotspot_list}]' \\\n"
+        else:
+            hotspot_line = ""  # no hotspot guidance: omit the option entirely
+        design_out_dir = out_dir / name
+        design_out_dir.mkdir(exist_ok=True)
+        print(f"[{name}] target {chain}{lo}-{hi} ({hi - lo + 1} of {full_hi - full_lo + 1} "
+              f"residues); hotspots: {hotspot_list or 'none'}")
+        check_run_params(design_out_dir, {
+            "pdb_path": str(pdb_path), "length": length,
+            "target": f"{chain}{lo}-{hi}", "hotspots": hotspot_list}, name)
 
-            hotspot_list = ",".join(hotspot_tokens)
-            if hotspot_tokens:
-                hotspot_line = f"        'ppi.hotspot_res=[{hotspot_list}]' \\\n"
-            else:
-                hotspot_line = ""  # no hotspot guidance: omit the option entirely
-            design_out_dir = out_dir / name
-            design_out_dir.mkdir(exist_ok=True)
-            print(f"[{name}] target {chain}{lo}-{hi} ({hi - lo + 1} of {full_hi - full_lo + 1} "
-                  f"residues); hotspots: {hotspot_list or 'none'}")
-            check_run_params(design_out_dir, {
-                "pdb_path": str(pdb_path), "length": length,
-                "target": f"{chain}{lo}-{hi}", "hotspots": hotspot_list}, name)
+        hydra_log_dir = design_out_dir / "logs"
+        hydra_log_dir.mkdir(exist_ok=True)
 
-            hydra_log_dir = design_out_dir / "logs"
-            hydra_log_dir.mkdir(exist_ok=True)
+        # Analyze files on disk to find which block segments are incomplete
+        missing_tasks = find_missing_tasks(design_out_dir, args.num_designs, args.designs_per_job)
 
-            # Analyze files on disk to find which block segments are incomplete
-            missing_tasks = find_missing_tasks(design_out_dir, args.num_designs, args.designs_per_job)
+        if not missing_tasks:
+            print(
+                f"[{name}] All tasks have completely generated. Target threshold fully reached. Skipping script setup.")
+            continue
 
-            if not missing_tasks:
-                print(
-                    f"[{name}] All tasks have completely generated. Target threshold fully reached. Skipping script setup.")
-                continue
+        array_range_str = build_array_string(missing_tasks)
+        print(f"[{name}] Incomplete/Missing tasks detected. Creating Slurm execution array for: {array_range_str}")
 
-            array_range_str = build_array_string(missing_tasks)
-            print(f"[{name}] Incomplete/Missing tasks detected. Creating Slurm execution array for: {array_range_str}")
+        script_text = SLURM_TEMPLATE.format(
+            design_name=name,
+            account=args.account,
+            time=args.time, cpus=cpus, mem=mem,
+            workers=args.workers,
+            container_sif=args.container_sif,
+            abs_in_dir=str(pdb_path.parent),
+            abs_out_dir=str(out_dir),
+            output_prefix=str(design_out_dir / "diffused_binder_cyclic"),
+            total_designs=args.num_designs,
+            designs_per_task=args.designs_per_job,
+            array_range_str=array_range_str,
+            cluster_specific_headers=clusterHeaders,
+            length=length,
+            chain=chain, lo=lo, hi=hi,
+            pdb_path=str(pdb_path),
+            hotspot_line=hotspot_line,
+            hydra_log_dir=str(hydra_log_dir)
+        )
 
-            script_text = SLURM_TEMPLATE.format(
-                design_name=name,
-                account=args.account,
-                time=args.time, cpus=cpus, mem=mem,
-                workers=args.workers,
-                container_sif=args.container_sif,
-                abs_in_dir=str(pdb_path.parent),
-                abs_out_dir=str(out_dir),
-                output_prefix=str(design_out_dir / "diffused_binder_cyclic"),
-                total_designs=args.num_designs,
-                designs_per_task=args.designs_per_job,
-                array_range_str=array_range_str,
-                cluster_specific_headers=clusterHeaders,
-                length=length,
-                chain=chain, lo=lo, hi=hi,
-                pdb_path=str(pdb_path),
-                hotspot_line=hotspot_line,
-                hydra_log_dir=str(hydra_log_dir)
-            )
-
-            script_path = out_dir / f"run_{name}.slurm"
-            script_path.write_text(script_text)
-            script_path.chmod(0o755)
-            written.append(script_path)
+        script_path = out_dir / f"run_{name}.slurm"
+        script_path.write_text(script_text)
+        script_path.chmod(0o755)
+        written.append(script_path)
 
     print(f"\nWrote {len(written)} Slurm sbatch script(s) to {out_dir}/")
     for p in written:
