@@ -249,6 +249,38 @@ def describe_gaps(structure, chain: str, lo: int, hi: int, original=None) -> str
     return msg
 
 
+def crop_exposure_detail(structure, chain, lo, hi):
+    """Residues buried in the whole chain that a crop to lo-hi would expose.
+
+    -> [(label, before, after)] sorted worst-first, [] if none, None if unavailable."""
+    mod, _ = load_reach_module()
+    if mod is None:
+        return None
+    import tempfile
+    mask = structure.chain_id == chain
+    with tempfile.TemporaryDirectory() as td:
+        whole = Path(td) / "whole.pdb"
+        write_pdb(structure[mask], whole)
+        sub = mask & (structure.res_id >= lo) & (structure.res_id <= hi)
+        part = Path(td) / "part.pdb"
+        write_pdb(structure[sub], part)
+        try:
+            cf = mod.build_context(str(whole), chain, (), 1, log=lambda *a, **k: None)
+            cp = mod.build_context(str(part), chain, (), 1, log=lambda *a, **k: None)
+        except ValueError:
+            return None
+        out = []
+        for r in cp["ca"]:
+            if r not in cf["ca"]:
+                continue
+            before = mod.sc_rel_sasa(cf["sel"], r, n=80)
+            after = mod.sc_rel_sasa(cp["sel"], r, n=80)
+            if before < 0.10 and after > 0.30:
+                out.append((f"{cp['nm'][r]}{r}", before, after))
+    out.sort(key=lambda t: -t[2])
+    return out
+
+
 def crop_exposure_report(structure, chain, segs, name):
     """For each candidate contiguous stretch, how much buried core would cropping expose?
 
@@ -375,6 +407,11 @@ def run_reachability(args, name, chain, hotspot_tokens, auto_keep):
     except ValueError as e:
         print(f"[{name}] site not resolved: {e}")
         label = None
+    if not hotspot_tokens and not site:
+        print(f"[{name}] no hotspots and no --ligand/--site-chain, so there is no site to")
+        print(f"[{name}] check. Diffusion will be unguided and will bind wherever there is")
+        print(f"[{name}] room. To check a site, pass --ligand <HET> or --site-chain <ID>.")
+        return None
     rep = None
     if hotspot_tokens:
         rep = mod.score_hotspots(ctx, [t[1:] for t in hotspot_tokens], site,
@@ -496,6 +533,24 @@ def main():
         print(f"[{name}] target_pos {target_pos}: chain {chain} residues {lo}-{hi} "
               f"({hi - lo + 1} of {full_hi - full_lo + 1}); "
               + ("hotspots inside range" if hotspot_tokens else "no hotspots"))
+        if (lo, hi) != (full_lo, full_hi) and not args.skip_reachability:
+            crop_newly = crop_exposure_detail(cleaned, chain, lo, hi)
+            if crop_newly is None:
+                pass
+            elif crop_newly:
+                print(f"[{name}] WARNING: this crop removes {chain}{full_lo}-{lo - 1}"
+                      + (f" and {chain}{hi + 1}-{full_hi}" if hi < full_hi else "")
+                      + f", which EXPOSES {len(crop_newly)} buried residue(s):")
+                for r, b, a in crop_newly[:8]:
+                    print(f"[{name}]   {r} {b:.2f} -> {a:.2f}")
+                if len(crop_newly) > 8:
+                    print(f"[{name}]   (+{len(crop_newly) - 8} more)")
+                print(f"[{name}]   That face does not exist in the intact protein. Diffusion")
+                print(f"[{name}]   will bind it, AfCycDesign will confirm it (same cropped")
+                print(f"[{name}]   target), and no later filter can tell. Fine for a pipeline")
+                print(f"[{name}]   control; not fine for binders you intend to use.")
+            else:
+                print(f"[{name}] crop check: nothing buried becomes exposed. Safe crop.")
     else:
         mask = cleaned.chain_id == chain
         lo = full_lo = int(cleaned.res_id[mask].min())
@@ -516,6 +571,10 @@ def main():
     write_pdb(cleaned, out_pdb)
     print(f"[{name}] wrote {out_pdb}")
 
+    crop_exposes = None
+    if target_pos and (lo, hi) != (full_lo, full_hi) and not args.skip_reachability:
+        _d = crop_exposure_detail(cleaned, chain, lo, hi)
+        crop_exposes = [r for r, _b, _a in (_d or [])] if _d is not None else None
     reach = None
     if not args.skip_reachability:
         reach = run_reachability(args, name, chain, hotspot_tokens, set(applied))
@@ -538,6 +597,7 @@ def main():
         "kept_hetero": sorted({k.upper() for k in args.keep_hetero}),
         "nonstandard_kept": nonstd,
         "reachability": reach,
+        "crop_exposes": crop_exposes,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     out_cfg = out_dir / f"{name}.config.json"
