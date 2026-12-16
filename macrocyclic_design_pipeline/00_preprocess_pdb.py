@@ -249,6 +249,60 @@ def describe_gaps(structure, chain: str, lo: int, hi: int, original=None) -> str
     return msg
 
 
+def crop_exposure_report(structure, chain, segs, name):
+    """For each candidate contiguous stretch, how much buried core would cropping expose?
+
+    Cutting a contig through a packed helix deletes the residues that cover the
+    core, so RFdiffusion is handed a hydrophobic face that does not exist in the
+    intact protein. Diffusion then binds it, AfCycDesign confidently predicts it
+    (it sees the same cropped target), and every later filter passes. Nothing
+    downstream can detect this, so it has to be said here."""
+    mod, err = load_reach_module()
+    if mod is None:
+        return f"  (cannot assess what each stretch would expose: {err})"
+    import tempfile
+    mask = structure.chain_id == chain
+    out = ["", "  What each stretch would cost, if you crop to it:"]
+    with tempfile.TemporaryDirectory() as td:
+        whole = Path(td) / "whole.pdb"
+        write_pdb(structure[mask], whole)
+        try:
+            ctx_full = mod.build_context(str(whole), chain, (), 1, log=lambda *a, **k: None)
+        except ValueError as e:
+            return f"  (cannot assess what each stretch would expose: {e})"
+        for lo, hi in segs:
+            sub = mask & (structure.res_id >= lo) & (structure.res_id <= hi)
+            f = Path(td) / f"s_{lo}_{hi}.pdb"
+            write_pdb(structure[sub], f)
+            try:
+                ctx = mod.build_context(str(f), chain, (), 1, log=lambda *a, **k: None)
+            except ValueError:
+                continue
+            newly = []
+            for r in ctx["ca"]:
+                if r not in ctx_full["ca"]:
+                    continue
+                before = mod.sc_rel_sasa(ctx_full["sel"], r, n=80)
+                after = mod.sc_rel_sasa(ctx["sel"], r, n=80)
+                if before < 0.10 and after > 0.30:
+                    newly.append((r, before, after))
+            n = hi - lo + 1
+            if not newly:
+                out.append(f"    {chain}{lo}-{hi} ({n} res): nothing buried becomes exposed. "
+                           f"Safe to crop here.")
+            else:
+                newly.sort(key=lambda t: -t[2])
+                shown = ", ".join(f"{ctx['nm'][r]}{r} {b:.2f}->{a:.2f}" for r, b, a in newly[:6])
+                out.append(f"    {chain}{lo}-{hi} ({n} res): WOULD EXPOSE {len(newly)} buried "
+                           f"residue(s) -- {shown}"
+                           + (f", +{len(newly) - 6} more" if len(newly) > 6 else ""))
+    out.append("    A stretch that exposes buried residues cuts through packed structure.")
+    out.append("    Diffusion will bind that new face, and nothing downstream will flag it.")
+    out.append("    Prefer a stretch that exposes nothing, or model the missing loop instead")
+    out.append("    of cropping at all.")
+    return "\n".join(out)
+
+
 def check_target_pos(structure, tokens, chain: str, target_pos: str):
     m = re.fullmatch(r"([A-Za-z]?)(\d+)\s*-\s*(\d+)", target_pos.strip())
     if not m:
@@ -450,7 +504,10 @@ def main():
 
     gap_msg = describe_gaps(cleaned, chain, lo, hi, original=structure)
     if gap_msg:
-        sys.exit(f"[{name}] {gap_msg}")
+        present = {int(r) for r in cleaned.res_id[cleaned.chain_id == chain]}
+        segs = _ranges([i for i in range(lo, hi + 1) if i in present])
+        extra = crop_exposure_report(cleaned, chain, segs, name) if not args.skip_reachability else ""
+        sys.exit(f"[{name}] {gap_msg}\n{extra}")
 
     nonstd = find_nonstandard(cleaned)
     report_nonstandard(nonstd, name)
