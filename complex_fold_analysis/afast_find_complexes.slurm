@@ -5,7 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=48
-#SBATCH --mem=125G
+#SBATCH --mem=750G
 #SBATCH --output=logs/complexes_%j.out
 
 # --- Default Parameters ---
@@ -15,18 +15,22 @@ FOLDSHEETS=()
 EXTRA=()
 
 # --- Parse Arguments Passed via sbatch ---
-# Usage: sbatch afast_find_complexes.slurm [-i input_dir] [-o out_prefix] [-s sheet.tsv]... [-m] [-a]
+# Usage: sbatch afast_find_complexes.slurm [-i input_dir] [-o out_prefix] [-s sheet.tsv]... [-m] [-a] [-r] [-R NAME:START-END]
 #   -s may be repeated, once per fold sheet
 #   -m  --merge_identical   pool sheet entries that share an identical sequence
 #   -a  --all_samples       also score every seed-*_sample-* model (much slower)
-while getopts "i:o:s:ma" opt; do
+#   -r  --dump_iface        also write <prefix>_interface_residues.tsv
+#   -R  --region            score one protein region too, e.g. -R bait:151-210
+while getopts "i:o:s:marR:" opt; do
   case ${opt} in
     i ) INPUT_DIR=$OPTARG ;;
     o ) OUT_PREFIX=$OPTARG ;;
     s ) FOLDSHEETS+=( "$OPTARG" ) ;;
     m ) EXTRA+=( --merge_identical ) ;;
     a ) EXTRA+=( --all_samples ) ;;
-    \? ) echo "Usage: sbatch afast_find_complexes.slurm [-i input_dir] [-o out_prefix] [-s sheet.tsv]... [-m] [-a]" && exit 1 ;;
+    r ) EXTRA+=( --dump_iface ) ;;
+    R ) EXTRA+=( --region "$OPTARG" ) ;;
+    \? ) echo "Usage: sbatch afast_find_complexes.slurm [-i input_dir] [-o out_prefix] [-s sheet.tsv]... [-m] [-a] [-r] [-R NAME:START-END]" && exit 1 ;;
   esac
 done
 

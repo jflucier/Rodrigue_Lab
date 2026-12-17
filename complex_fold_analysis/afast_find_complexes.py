@@ -382,6 +382,8 @@ def analyze_model(files, entities, args, exact_only=False, global_entities=None,
             ra = np.unique(A["atom_res"][cc[:, 0]]) if len(cc) else np.array([], int)
             rb = np.unique(B["atom_res"][cc[:, 1]]) if len(cc) else np.array([], int)
             res_pairs = {(A["atom_res"][i], B["atom_res"][j]) for i, j in cc}
+            row["_resA"] = [A["residues"][i].get_id()[1] for i in ra]
+            row["_resB"] = [B["residues"][j].get_id()[1] for j in rb]
             row["atom_contacts"] = int(len(cc))
             row["res_pairs"] = len(res_pairs)
             row["iface_res_A"] = len(ra)
@@ -408,6 +410,25 @@ def analyze_model(files, entities, args, exact_only=False, global_entities=None,
             else:
                 row.update(ipsae=np.nan, ipsae_AtoB=np.nan, ipsae_BtoA=np.nan,
                            iface_pae=np.nan, max_contact_prob=np.nan)
+            for label, rname, rstart, rend in getattr(args, "_regions", []):
+                vals = {f"{label}_len": 0, f"{label}_iface_res": 0,
+                        f"{label}_frac": np.nan, f"{label}_ipsae": np.nan}
+                for C, other_idx, own_idx, own_iface in ((A, ib, ia, ra), (B, ia, ib, rb)):
+                    if C["protein"].upper() != rname and C["label"].split("#")[0].upper() != rname:
+                        continue
+                    sel = [i for i, r in enumerate(C["residues"])
+                           if rstart <= r.get_id()[1] <= rend]
+                    if not sel:
+                        continue
+                    hit = len(set(own_iface) & set(sel))
+                    vals[f"{label}_len"] = len(sel)
+                    vals[f"{label}_iface_res"] = hit
+                    vals[f"{label}_frac"] = round(hit / len(sel), 3)
+                    if pae is not None and own_idx is not None and other_idx is not None:
+                        vals[f"{label}_ipsae"] = round(
+                            ipsae_one_way(pae[np.ix_(own_idx[sel], other_idx)], args.pae_cutoff), 4)
+                    break
+                row.update(vals)
             call_edge(row, args)
             pairs.append(row)
 
@@ -637,11 +658,39 @@ def main():
     ap.add_argument("--merge_identical", action="store_true",
                     help="Treat sheet entries that share an identical sequence as one protein "
                          "(first name wins), so they are not split across the consensus table.")
+    ap.add_argument("--region", metavar="[LABEL=]NAME:START-END", action="append",
+                    help="Also score the interface restricted to one protein's residue range, "
+                         "e.g. bait:151-210 or core=bait:151-210. Repeat for several regions. "
+                         "Each adds <label>_len, <label>_iface_res, <label>_frac and "
+                         "<label>_ipsae to the pairs table, the ipSAE being computed from that "
+                         "region's PAE rows only. The label defaults to 'region' for a single "
+                         "unlabelled region, otherwise to NAME_START_END")
+    ap.add_argument("--dump_iface", action="store_true",
+                    help="Also write <prefix>_interface_residues.tsv: the residue numbers of "
+                         "each chain that are in contact, one row per chain pair")
     ap.add_argument("-w", "--workers", type=int, default=1,
                     help="Parallel worker processes over fold folders (1)")
     ap.add_argument("--all_samples", action="store_true",
                     help="Also score every seed-*_sample-* model and report agreement")
     args = ap.parse_args()
+    args._regions = []
+    for spec in (args.region or []):
+        spec = spec.strip()
+        label = None
+        if "=" in spec.split(":", 1)[0]:
+            label, spec = spec.split("=", 1)
+        m = re.match(r"^(.+):(\d+)-(\d+)$", spec)
+        if not m:
+            ap.error("--region must look like [LABEL=]NAME:START-END, e.g. core=bait:151-210")
+        name, a, b = m.group(1).upper(), int(m.group(2)), int(m.group(3))
+        if a > b:
+            ap.error(f"--region {spec}: START must not be greater than END")
+        if label is None:
+            label = "region" if len(args.region) == 1 else f"{m.group(1)}_{a}_{b}"
+        label = re.sub(r"[^0-9A-Za-z_]", "_", label)
+        if label in [r[0] for r in args._regions]:
+            ap.error(f"--region: duplicate label '{label}'; give distinct LABEL= prefixes")
+        args._regions.append((label, name, a, b))
 
     jobs, dupes, all_entities = ({}, [], [])
     if args.foldsheet:
@@ -741,7 +790,23 @@ def main():
     cons_rows.sort(key=lambda r: (-r["n_folds_interface"] / r["n_folds"],
                                   -(r["best_ipsae"] if not np.isnan(r["best_ipsae"]) else -1)))
 
-    write_tsv(f"{args.out_prefix}_pairs.tsv", all_pairs, PAIR_COLS)
+    pair_cols = list(PAIR_COLS)
+    for label, _, _, _ in args._regions:
+        pair_cols += [f"{label}_len", f"{label}_iface_res",
+                      f"{label}_frac", f"{label}_ipsae"]
+    write_tsv(f"{args.out_prefix}_pairs.tsv", all_pairs, pair_cols)
+    if args.dump_iface:
+        path = f"{args.out_prefix}_interface_residues.tsv"
+        with open(path, "w", newline="") as fh:
+            w = csv.writer(fh, delimiter="\t")
+            w.writerow(["job", "chain_A", "protein_A", "chain_B", "protein_B",
+                        "n_res_A", "n_res_B", "iface_res_A", "iface_res_B"])
+            for r in all_pairs:
+                a, b = r.get("_resA") or [], r.get("_resB") or []
+                w.writerow([r["job"], r["chain_A"], r["protein_A"], r["chain_B"], r["protein_B"],
+                            len(a), len(b),
+                            ",".join(map(str, a)) or "-", ",".join(map(str, b)) or "-"])
+        print(f"  {os.path.basename(path)}")
     write_tsv(f"{args.out_prefix}_complexes.tsv", all_cplx, CPLX_COLS)
     write_tsv(f"{args.out_prefix}_pair_consensus.tsv", cons_rows, CONS_COLS)
     if skipped:
