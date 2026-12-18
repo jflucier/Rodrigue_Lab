@@ -55,6 +55,7 @@ Which PDB to use:
 """
 import argparse
 import math
+import re
 import sys
 from collections import defaultdict
 
@@ -386,6 +387,32 @@ def print_site_report(ctx, site, label, cutoff, min_room, span_limit, log=print)
     return scored
 
 
+def span_limit_from_length(length_str):
+    """Span a macrocycle of the SHORTEST length in the range can bridge, in A.
+
+    Measured on RFpeptides backbones: a ring's own max CA-CA span is about n A
+    for n residues, and the target residues it contacts sit 2-4 A wider than
+    that, because contacts radiate outward from the ring. So shortest + 3 A.
+
+    Keyed on the shortest length, not the longest, so a set is only called
+    compact when EVERY macrocycle in the range can bridge it. With 7-15, a
+    third of the backbones are 7-9mers that cannot reach across 12 A whatever
+    the hotspots say.
+
+    -> float, or None if length_str is empty or unparsable.
+    """
+    s = (length_str or "").strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", s) or re.fullmatch(r"(\d+)", s)
+    if not m:
+        return None
+    lo = int(m.group(1))
+    if lo <= 0:
+        return None
+    return float(lo) + 3.0
+
+
 def parse_hotspot_tokens(spec):
     """'A157,A190' or '157,190' -> ['157','190']"""
     out = []
@@ -416,12 +443,22 @@ def main():
                     help="Treat this HET residue as part of the protein (e.g. MSE, SEP). "
                          "Repeatable. Pass the same names you pass to 00_preprocess_pdb.py.")
     ap.add_argument("--ligand-cutoff", type=float, default=4.5)
-    ap.add_argument("--span-limit", type=float, default=DEFAULT_SPAN_LIMIT,
-                    help="max CA-CA spread a macrocycle is assumed to reach")
+    ap.add_argument("--length", default="",
+                    help="macrocycle length range (e.g. 7-15). Used only to derive "
+                         "--span-limit when that is not given explicitly.")
+    ap.add_argument("--span-limit", type=float, default=None,
+                    help=f"max CA-CA spread a macrocycle is assumed to reach. Default: "
+                         f"derived from --length (shortest + 3 A), else {DEFAULT_SPAN_LIMIT:g}")
     ap.add_argument("--min-room", type=float, default=DEFAULT_MIN_ROOM,
                     help="room below this counts as unreachable")
     ap.add_argument("--samples", type=int, default=DEFAULT_SAMPLES)
     a = ap.parse_args()
+    if a.span_limit is None:
+        derived = span_limit_from_length(a.length)
+        a.span_limit = derived if derived else DEFAULT_SPAN_LIMIT
+        if derived:
+            print(f"[*] span limit {a.span_limit:g} A, derived from --length {a.length} "
+                  f"(shortest ring {a.length.split('-')[0].strip()} + 3 A)")
 
     chain = a.chain
     if not chain and a.hotspots:

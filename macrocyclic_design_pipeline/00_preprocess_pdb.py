@@ -368,6 +368,32 @@ def write_pdb(structure, out_path: Path):
 
 
 # ---------------------------------------------------------------- reachability
+def span_limit_from_length(length_str):
+    """Span a macrocycle of the SHORTEST length in the range can bridge, in A.
+
+    Measured on RFpeptides backbones: a ring's own max CA-CA span is about n A
+    for n residues, and the target residues it contacts sit 2-4 A wider than
+    that, because contacts radiate outward from the ring. So shortest + 3 A.
+
+    Keyed on the shortest length, not the longest, so a set is only called
+    compact when EVERY macrocycle in the range can bridge it. With 7-15, a
+    third of the backbones are 7-9mers that cannot reach across 12 A whatever
+    the hotspots say.
+
+    -> float, or None if length_str is empty or unparsable.
+    """
+    s = (length_str or "").strip()
+    if not s:
+        return None
+    m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", s) or re.fullmatch(r"(\d+)", s)
+    if not m:
+        return None
+    lo = int(m.group(1))
+    if lo <= 0:
+        return None
+    return float(lo) + 3.0
+
+
 def load_reach_module():
     """Import 00b_check_hotspot_reachability.py (digit-led name, so by path)."""
     import importlib.util
@@ -476,7 +502,9 @@ def main():
                     help="chain of a bound peptide/protein partner defining the site")
     ap.add_argument("--ligand-cutoff", type=float, default=4.5)
     ap.add_argument("--min-room", type=float, default=0.20)
-    ap.add_argument("--span-limit", type=float, default=12.0)
+    ap.add_argument("--span-limit", type=float, default=None,
+                    help="max CA-CA spread a macrocycle is assumed to reach. Default: "
+                         "derived from --length (shortest ring + 3 A), else 12.0")
     ap.add_argument("--samples", type=int, default=2000)
     ap.add_argument("--skip-reachability", action="store_true",
                     help="do not run the 00b check")
@@ -500,6 +528,15 @@ def main():
             sys.exit(f"--canonicalize expects RES=PARENT, got {spec!r}")
         k, v = spec.split("=", 1)
         extra_map[k.strip()] = v.strip()
+
+    if args.span_limit is None:
+        _d = span_limit_from_length(args.length)
+        args.span_limit = _d if _d else 12.0
+        if _d:
+            print(f"[{name}] span limit {args.span_limit:g} A, derived from --length "
+                  f"{args.length.strip()} (shortest ring "
+                  f"{args.length.strip().split('-')[0]} + 3 A): a set wider than this "
+                  f"cannot be bridged by every macrocycle in the range")
 
     structure = load_structure(args.pdb_path)
     n_atoms_before = structure.array_length()
@@ -595,6 +632,7 @@ def main():
         "chain_hi": full_hi,
         "canonicalized": applied,
         "kept_hetero": sorted({k.upper() for k in args.keep_hetero}),
+        "span_limit": args.span_limit,
         "nonstandard_kept": nonstd,
         "reachability": reach,
         "crop_exposes": crop_exposes,
