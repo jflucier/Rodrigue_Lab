@@ -293,6 +293,13 @@ def score_hotspots(ctx, hotspots, site=None, min_room=DEFAULT_MIN_ROOM,
     elif frac_ok <= 0.5:
         verdict = "REJECT"
         detail = "half or more of the set cannot be reached by a peptide backbone"
+    elif bad:
+        # Fewer than half are unreachable, so the set as a whole is still usable --
+        # but saying "reachable" here would contradict the unreachable line above.
+        names = ", ".join(f"{nm[b_]}{b_}" for b_ in bad)
+        verdict = "PARTIAL"
+        detail = (f"{len(rows) - len(bad)} of {len(rows)} hotspots are reachable; "
+                  f"{names} will most likely be ignored by diffusion")
     elif mean < ctx["baseline"]:
         verdict = "RISKY"
         detail = "reachable individually, but at or below this protein's own baseline"

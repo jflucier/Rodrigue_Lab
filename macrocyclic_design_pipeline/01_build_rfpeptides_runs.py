@@ -363,11 +363,10 @@ def load_target_rows(path):
             if not cfg.get(k):
                 sys.exit(f"{p.name} is missing {k!r}")
         reach = cfg.get("reachability") or {}
-        if reach.get("verdict") == "REJECT":
-            print(f"[WARN] {cfg['design_name']}: step 00 judged this hotspot set "
-                  f"unreachable\n       ({reach.get('detail')}). "
-                  f"Diffusion will most likely ignore the\n       unreachable hotspots and "
-                  f"bind elsewhere. See 00b_check_hotspot_reachability.py.")
+        if reach.get("verdict") in ("REJECT", "PARTIAL"):
+            print(f"[WARN] {cfg['design_name']}: step 00 flagged this hotspot set "
+                  f"({reach.get('verdict')}):\n       {reach.get('detail')}."
+                  f"\n       Re-check with 00b_check_hotspot_reachability.py.")
         return [{
             "design_name": cfg["design_name"],
             "pdb_path": cfg["pdb_path"],
