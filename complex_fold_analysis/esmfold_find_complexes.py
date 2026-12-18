@@ -53,7 +53,8 @@ def _ca_coords_and_plddt(chain):
     return np.array(coords, dtype=float), plddt
 
 
-def process_single_pdb(pdb_path, distance_threshold, min_density_pct, min_interface_plddt):
+def process_single_pdb(pdb_path, distance_threshold, min_density_pct, min_interface_plddt,
+                       regions=()):
     """Score one predicted complex.
 
     The original script ranked hits on interface density alone, i.e. the fraction of the
@@ -111,6 +112,21 @@ def process_single_pdb(pdb_path, distance_threshold, min_density_pct, min_interf
         if interface_plddt < min_interface_plddt:
             return None
 
+        extra = []
+        for _label, start, end in regions:
+            # residues of the BAIT inside [start, end], 1-based inclusive
+            idx = np.arange(1, bait_length + 1)
+            in_region = (idx >= start) & (idx <= end)
+            n_region = int(in_region.sum())
+            if n_region == 0:
+                extra += [0, 0.0, 0.0, 0.0]
+                continue
+            hit_mask = in_region & interacting_bait_residues
+            n_hit = int(hit_mask.sum())
+            share = (n_hit / contacting_bait_count * 100.0) if contacting_bait_count else 0.0
+            pl = float(np.mean(plddt_A[hit_mask])) if n_hit else 0.0
+            extra += [n_hit, round(n_hit / n_region * 100.0, 2), round(share, 2), round(pl, 2)]
+
         return (
             filename,
             round(interface_density, 2),
@@ -127,7 +143,7 @@ def process_single_pdb(pdb_path, distance_threshold, min_density_pct, min_interf
             bait_length,
             target_length,
             round(ip_bait - float(np.mean(plddt_A)), 2),
-        )
+        ) + tuple(extra)
 
     except Exception as e:
         return ("ERROR", f"Error parsing {filename}: {str(e)}")
@@ -161,10 +177,43 @@ def main():
                              "confidence there, while a non-specific drape does not. Raw "
                              "interface_plddt mostly tracks how well-folded the PARTNER is, so it "
                              "ranks big well-folded proteins first regardless of the interface.")
+    parser.add_argument("-R", "--region", metavar="[LABEL=]START-END", action="append",
+                        help="Decompose the BAIT interface over a residue range, e.g. "
+                             "core=151-210. Repeat for several regions. Each adds four columns: "
+                             "<label>_res (bait residues of the region in contact), <label>_frac "
+                             "(%% of the region in contact), <label>_share (%% of ALL bait contacts "
+                             "falling in the region) and <label>_plddt (mean pLDDT of those "
+                             "residues). _share is the discriminating one: it says WHERE on the "
+                             "bait the partner sits, which raw density cannot.")
     parser.add_argument("-w", "--workers", type=int, default=None,
                         help="Number of parallel CPU processes. (Default: Auto-detects all cores)")
 
     args = parser.parse_args()
+
+    import re as _re
+    regions = []
+    for spec in (args.region or []):
+        spec = spec.strip()
+        label = None
+        if "=" in spec:
+            label, spec = spec.split("=", 1)
+        m = _re.match(r"^(\d+)-(\d+)$", spec)
+        if not m:
+            parser.error("--region must look like [LABEL=]START-END, e.g. core=151-210")
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            parser.error(f"--region {spec}: START must not be greater than END")
+        if label is None:
+            label = f"r{a}_{b}"
+        label = _re.sub(r"[^0-9A-Za-z_]", "_", label)
+        if label in [r[0] for r in regions]:
+            parser.error(f"--region: duplicate label '{label}'")
+        regions.append((label, a, b))
+    regions = tuple(regions)
+
+    out_columns = list(COLUMNS)
+    for label, _a, _b in regions:
+        out_columns += [f"{label}_res", f"{label}_frac", f"{label}_share", f"{label}_plddt"]
 
     pdb_files = glob.glob(os.path.join(args.input_dir, "*.pdb"))
     total_files = len(pdb_files)
@@ -173,6 +222,8 @@ def main():
         print(f"Error: No .pdb files found in {args.input_dir}")
         return
 
+    if regions:
+        print("Regions on the bait: " + ", ".join(f"{l} = {a}-{b}" for l, a, b in regions))
     print(f"Found {total_files:,} structures. Interface density >= {args.min_density}% "
           f"at {args.distance} A, interface pLDDT >= {args.min_interface_plddt}; "
           f"ranking by {args.sort}.")
@@ -183,7 +234,7 @@ def main():
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
         future_to_pdb = {
             executor.submit(process_single_pdb, path, args.distance, args.min_density,
-                            args.min_interface_plddt): path
+                            args.min_interface_plddt, regions): path
             for path in pdb_files
         }
 
@@ -211,7 +262,7 @@ def main():
     hits.sort(key=lambda x: (x[sort_col], x[5], x[1]), reverse=True)
 
     with open(args.output, "w") as f:
-        f.write("\t".join(COLUMNS) + "\n")
+        f.write("\t".join(out_columns) + "\n")
         for h in hits:
             row = list(h)
             row[1] = f"{row[1]}%"          # keep the original "12.91%" formatting
