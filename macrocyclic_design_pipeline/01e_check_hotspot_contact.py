@@ -42,6 +42,7 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -90,6 +91,70 @@ def contacts(binder, target, cutoff):
     return hit
 
 
+def label_or(x):
+    return x if x else "site"
+
+
+def load_reach_module():
+    """Import 00b_check_hotspot_reachability.py (digit-led name, so by path)."""
+    import importlib.util
+    q = Path(__file__).resolve().with_name("00b_check_hotspot_reachability.py")
+    if not q.is_file():
+        return None, f"{q.name} not found next to this script"
+    try:
+        spec = importlib.util.spec_from_file_location("hotspot_reach", q)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod, None
+    except Exception as e:                                        # noqa: BLE001
+        return None, f"could not import {q.name}: {e}"
+
+
+def find_source_pdb(backbones_dir):
+    """The ORIGINAL pdb, from the config step 00 wrote beside the processed one.
+
+    run_params.json points at the PROCESSED pdb, which has no ligand -- step 00
+    strips them -- so the site has to be read from the original."""
+    d = Path(backbones_dir)
+    for cand in (d / "run_params.json", d.parent / "run_params.json"):
+        if not cand.is_file():
+            continue
+        try:
+            pp = json.loads(cand.read_text()).get("pdb_path", "")
+        except Exception:                                         # noqa: BLE001
+            return None
+        if not pp:
+            return None
+        cfg = Path(pp).with_suffix("").with_suffix(".config.json")
+        if not cfg.is_file():
+            cfg = Path(pp).parent / (Path(pp).stem + ".config.json")
+        if cfg.is_file():
+            try:
+                src = json.loads(cfg.read_text()).get("source_pdb")
+            except Exception:                                     # noqa: BLE001
+                return None
+            if src and Path(src).is_file():
+                return src
+    return None
+
+
+def resolve_site_resids(pdb, chain, ligand, site_chain, cutoff, log=print):
+    """-> ({resid: n_ligand_atom_contacts}, label) for the site in the ORIGINAL pdb."""
+    mod, err = load_reach_module()
+    if mod is None:
+        log(f"  [WARN] site coverage unavailable: {err}")
+        return None, None
+    try:
+        ctx = mod.build_context(pdb, chain, (), 1, log=lambda *a, **k: None)
+        atoms, label = mod.resolve_site(ctx, ligand, site_chain, cutoff, log=log)
+        if not atoms:
+            return None, None
+        return mod.site_contacts(ctx, atoms, cutoff), label
+    except ValueError as e:
+        log(f"  [WARN] site coverage unavailable: {e}")
+        return None, None
+
+
 def load_hotspots(arg, backbones_dir):
     if arg:
         src = "--hotspots"
@@ -130,6 +195,16 @@ def main():
     ap.add_argument("--max-macrocycle-len", type=int, default=30)
     ap.add_argument("--max", type=int, default=None, help="only the first N backbones")
     ap.add_argument("--top", type=int, default=12, help="how many contacted residues to list")
+    ap.add_argument("--ligand", default=None, metavar="RES_NAME",
+                    help="HET residue in the ORIGINAL pdb whose contacts define the site "
+                         "(e.g. KAN). Reports how much of that site the backbones cover, "
+                         "which is the question hotspot fraction alone cannot answer.")
+    ap.add_argument("--site-chain", default=None, metavar="CHAIN",
+                    help="chain of a bound peptide/protein partner defining the site")
+    ap.add_argument("--target-pdb", default=None,
+                    help="the ORIGINAL pdb holding the ligand. Default: source_pdb from "
+                         "the config step 00 wrote beside the processed pdb.")
+    ap.add_argument("--site-cutoff", type=float, default=4.5)
     ap.add_argument("--out", default=None, help="per-design CSV (default: none)")
     a = ap.parse_args()
 
@@ -141,6 +216,15 @@ def main():
         pdbs = pdbs[: a.max]
 
     hot, hot_src = load_hotspots(a.hotspots, d)
+    site, site_label = None, None
+    if a.ligand or a.site_chain:
+        src = a.target_pdb or find_source_pdb(d)
+        if not src:
+            sys.exit("--ligand/--site-chain needs the original pdb; none found via the "
+                     "step 00 config. Pass --target-pdb explicitly.")
+        print(f"[*] site from {src}")
+        site, site_label = resolve_site_resids(src, None, a.ligand, a.site_chain,
+                                               a.site_cutoff)
     print(f"[*] {len(pdbs)} backbone(s) under {d}")
     print(f"[*] hotspots {','.join(hot)}  (from {hot_src})")
 
@@ -148,6 +232,7 @@ def main():
     per_hot = Counter()
     seen_resids = None
     fracs = []
+    site_recall, site_prec, site_wt = [], [], []
     rows = []
     n_skip = 0
     hot_missing_warned = False
@@ -170,6 +255,13 @@ def main():
                 hot_missing_warned = True
         idx = contacts(binder, target, a.contact_cutoff)
         touched = {resids[i] for i in idx}
+        if site is not None:
+            sset = {str(k) for k in site}
+            hit = touched & sset
+            site_recall.append(len(hit) / len(sset) if sset else 0.0)
+            site_prec.append(len(hit) / len(touched) if touched else 0.0)
+            wt = sum(site[int(r)] for r in hit)
+            site_wt.append(wt / sum(site.values()) if site else 0.0)
         for r in touched:
             freq[r] += 1
         got = [h for h in hot if h in touched]
@@ -204,12 +296,39 @@ def main():
         bar = "#" * int(round(40 * c / n))
         print(f"  {h:>6}  {c / n:5.2f}  {bar}")
 
+    if site is not None and site_recall:
+        def _avg(v):
+            return sum(v) / len(v) if v else 0.0
+        print(f"\nligand-site coverage ({label_or(site_label)}, {len(site)} residues "
+              f"within {a.site_cutoff:g} A)")
+        print(f"  site residues touched per backbone : {_avg(site_recall):.2f}"
+              f"   ({_avg(site_recall) * len(site):.1f} of {len(site)})")
+        print(f"  weighted by ligand atom contacts   : {_avg(site_wt):.2f}")
+        print(f"  of each backbone's contacts, share on the site : {_avg(site_prec):.2f}")
+        print(f"\n  per site residue, fraction of backbones contacting it")
+        for r in sorted(site, key=lambda x: -freq.get(str(x), 0)):
+            f_ = freq.get(str(r), 0) / n
+            bar = "#" * int(round(30 * f_))
+            mark = "  <-- hotspot" if str(r) in set(hot) else ""
+            print(f"    {r:>5} ({site[r]:2d} lig. contacts)  {f_:5.2f}  {bar}{mark}")
+
     print(f"\nmost contacted target residues (top {a.top})")
     for r, c in freq.most_common(a.top):
         tag = "  <-- hotspot" if r in set(hot) else ""
         print(f"  {r:>6}  {c / n:5.2f}{tag}")
 
-    print("\nverdict:", end=" ")
+    if site is not None and site_recall:
+        sr = sum(site_recall) / len(site_recall)
+        print("\nsite verdict:", end=" ")
+        if sr >= 0.25:
+            print(f"backbones are ON the site ({sr:.0%} of it per backbone).")
+        elif sr >= 0.10:
+            print(f"backbones touch the EDGE of the site ({sr:.0%} per backbone).")
+        else:
+            print(f"backbones are OFF the site ({sr:.0%} per backbone) -- whatever the")
+            print("              hotspot fraction says, they are not binding where you want.")
+
+    print("\nhotspot verdict:", end=" ")
     if hot_missing_warned:
         print("hotspot numbering does not match the target -- fix that before reading anything else.")
     elif mean >= 0.6:
